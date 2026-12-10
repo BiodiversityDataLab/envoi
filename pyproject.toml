@@ -62,7 +62,7 @@ dev = [
     # so local checks, the pre-commit hooks, and CI give the same results.
     # See "Development setup" in CONTRIBUTING.md.
     "ruff==0.17.6",
-    "black==26.12.0",
+    "black==26.10.1",
     "build>=1.0.0",
     "twine>=4.0.0",
 ]

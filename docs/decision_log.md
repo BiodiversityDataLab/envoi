@@ -437,16 +437,18 @@ This entry changes three values of "Hosted limits and retention" (2026-10-08). T
 The user decided this on 2026-12-10.
 
 - **Decision:**
-  - The `dev` extra in `pyproject.toml` pins `ruff==0.17.6` and `black==26.12.0`. `.pre-commit-config.yaml` uses the same revs.
+  - The `dev` extra in `pyproject.toml` pins `ruff==0.17.6` and `black==26.10.1`. `.pre-commit-config.yaml` uses the same revs.
   - The weekly workflow `.github/workflows/pre-commit-autoupdate.yml` is removed.
   - These versions stay fixed. Only a maintainer decision changes them, and then both files change in the same commit.
 - **Reason:**
   - Before, CI installed the newest ruff and black from PyPI (`ruff>=0.5.0`, `black>=24.3.0`), but the pre-commit hooks used fixed revs. A new release could make CI fail on code that passed the local hooks. Ruff 0.17 did this with rule SIM102 in `extract.py`.
   - The autoupdate workflow could not open pull requests ("GitHub Actions is not permitted to create or approve pull requests"). It failed every week since at least 2026-11-09. Its updates also did not prevent the CI failures, because CI used the newest versions in all cases.
+  - Black 26.10.1 is the newest black that installs on Python 3.10, which envoi supports. Black 26.12.0 needs Python 3.11 or later. Black changes its stable style only in the first release of a year, so 26.10.1 and 26.12.0 format code the same.
 - **Rejected:**
   - Keep the workflow and let GitHub Actions open pull requests: CI does not run on pull requests that the workflow token opens, and the versions continue to change.
   - Run `pre-commit run --all-files` in CI instead of pinning the `dev` extra: `ruff check` and `black --check` in the development environment would still use the newest versions. This also needs changes to `ci.yml` and to the commands in `AGENTS.md`.
   - Remove only the workflow: CI continues to use the newest versions and fails after new releases.
+  - Black 26.12.0: it does not install on Python 3.10, so the `dev` extra fails to install in the Python 3.10 CI jobs.
 - **Consequences:**
   - New ruff rules and black styles do not come into the project automatically.
   - Contributors run `pip install -e ".[dev]"` again to get the pinned versions.
