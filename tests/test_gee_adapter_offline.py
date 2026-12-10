@@ -1225,6 +1225,81 @@ class TestEnsureGeeInit:
         assert earth_engine_session.events == ["init_gee", "patch_session_pool(50)"]
 
 
+class TestCredentialsPreFlightCheck:
+    """``GeeRasterAdapter.check_dataset`` checks that Earth Engine can start, without a request."""
+
+    @pytest.fixture
+    def no_credentials(self, monkeypatch, tmp_path):
+        """Earth Engine is not initialized, and the key lookup finds no file.
+
+        ``$ENVOI_EE_CREDENTIALS`` names a file that does not exist. The lookup
+        then stops there, so a key in the user config directory or in
+        ``./credentials/`` of this computer does not count. ``init_gee`` must
+        not run: the check starts no session.
+        """
+        missing_key_path = tmp_path / "missing_key.json"
+        monkeypatch.setenv("ENVOI_EE_CREDENTIALS", str(missing_key_path))
+        monkeypatch.setattr(ee.data, "is_initialized", lambda: False)
+
+        def refuse_init_gee(*args, **kwargs):
+            raise AssertionError("init_gee() ran: Earth Engine initialization started.")
+
+        monkeypatch.setattr("envoi.auth.init_gee", refuse_init_gee)
+        return missing_key_path
+
+    def test_initialized_earth_engine_passes_without_a_key_file(self, no_credentials, monkeypatch):
+        """An initialized session (the user's, or the web app worker's) is enough."""
+        monkeypatch.setattr(ee.data, "is_initialized", lambda: True)
+
+        _image._check_gee_can_start()
+
+    def test_key_file_passes_without_starting_earth_engine(self, no_credentials):
+        """A key file in the lookup is enough. The check does not read it."""
+        no_credentials.write_text("not read by the check", encoding="utf-8")
+
+        _image._check_gee_can_start()
+
+    def test_no_session_and_no_key_file_raise_the_error_of_init_gee(self, no_credentials):
+        """The error is the ``FileNotFoundError`` of ``init_gee()``, with the checked locations."""
+        with pytest.raises(FileNotFoundError) as error_info:
+            GeeRasterAdapter.check_dataset(
+                {"data_source": "earth_engine", "path": "users/test/image"},
+                context="Output 'terrain': dataset 'stub_gee'",
+            )
+
+        message = str(error_info.value)
+        assert message.startswith("Google Earth Engine credentials not found. Checked:\n")
+        # repr(), as in the message: on Windows it doubles each backslash.
+        assert f"$ENVOI_EE_CREDENTIALS (currently: {str(no_credentials)!r})" in message
+
+    def test_call_without_credentials_stops_before_any_output(
+        self, no_credentials, sample_df, dem_tif, tmp_path
+    ):
+        """A local run config before an Earth Engine one writes no output when the key is missing."""
+        update_catalog(
+            {"datasets": {"local_dem": {"data_source": "local", "path": str(dem_tif), "bands": 1}}}
+        )
+        output_dir = tmp_path / "outputs"
+        output_dir.mkdir()
+        run_configs = [
+            {
+                "batch_id": "local_run",
+                "datasets": ["local_dem"],
+                "settings": {"output_type": "tabular", "statistics": ["mean"]},
+            },
+            {
+                "batch_id": "gee_run",
+                "datasets": ["dem_copernicus_glo30"],
+                "settings": {"output_type": "tabular", "statistics": ["mean"]},
+            },
+        ]
+
+        with pytest.raises(FileNotFoundError, match="Google Earth Engine credentials not found"):
+            extract(sample_df, run_configs, output_dir=output_dir)
+
+        assert not any(output_dir.iterdir())
+
+
 def _stub_failing_timestamp_request(monkeypatch, request_error: Exception) -> None:
     """Replace ``ee`` in ``_image`` so the timestamp request raises ``request_error``."""
 
@@ -1571,6 +1646,9 @@ def stub_gee_dataset(monkeypatch, stub_combined_reducer) -> GeeRasterAdapter:
     # get the module itself from the import system.
     extract_module = importlib.import_module("envoi.extract")
     monkeypatch.setattr(extract_module, "get_adapter", lambda data_source: PreparedStubAdapter)
+    # The pre-flight check of GeeRasterAdapter passes when Earth Engine is
+    # initialized. The stub builds start no Earth Engine session.
+    monkeypatch.setattr(ee.data, "is_initialized", lambda: True)
     return adapter
 
 
@@ -1804,6 +1882,9 @@ def counting_stub_gee_collection(monkeypatch, stub_combined_reducer) -> SimpleNa
             _stub_tile_exports(self, set())
 
     monkeypatch.setattr(_extract_module, "get_adapter", lambda data_source: CountingStubAdapter)
+    # The pre-flight check of GeeRasterAdapter passes when Earth Engine is
+    # initialized. The stub builds start no Earth Engine session.
+    monkeypatch.setattr(ee.data, "is_initialized", lambda: True)
     return records
 
 

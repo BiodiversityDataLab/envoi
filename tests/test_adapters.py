@@ -119,15 +119,18 @@ class TestBaseAdapterInterface:
         assert inspected_entry is not entry
         assert entry == {"data_source": "any", "path": "not/a/file", "bands": [1]}
 
-    def test_parity_check_covers_inherited_and_overridden_check_dataset(self):
-        """The Earth Engine adapter inherits ``check_dataset`` and the local adapter overrides it.
+    def test_parity_check_covers_inherited_and_overridden_class_methods(self):
+        """Each built-in adapter inherits one class method of ``BaseAdapter`` and overrides another.
 
         ``TestAdapterSignatureParity.test_class_methods_match_base_adapter``
-        then checks both cases.
+        then checks both cases. Both adapters override ``check_dataset``.
         """
-        assert "check_dataset" not in vars(_REG["earth_engine"])
-        assert isinstance(inspect.getattr_static(_REG["local"], "check_dataset"), classmethod)
-        assert "check_dataset" in vars(_REG["local"])
+        assert "inspect_catalog_entry" not in vars(_REG["earth_engine"])
+        assert "validate_catalog_entry" not in vars(_REG["local"])
+        for data_source in ("earth_engine", "local"):
+            adapter_class = _REG[data_source]
+            assert "check_dataset" in vars(adapter_class), data_source
+            assert isinstance(inspect.getattr_static(adapter_class, "check_dataset"), classmethod)
 
     def test_capability_declarations_default_to_empty_frozensets(self):
         """Each capability declaration of ``BaseAdapter`` is an empty ``frozenset``."""

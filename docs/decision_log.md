@@ -581,3 +581,20 @@ The user decided this on 2026-12-10.
   - New ruff rules and black styles do not come into the project automatically.
   - Contributors run `pip install -e ".[dev]"` again to get the pinned versions.
   - Gitleaks also stays at its pinned rev (v8.30.0) in `.pre-commit-config.yaml`.
+
+## 2026-12-10 — Earth Engine credentials in the pre-flight check
+
+This entry completes "Credentials check before the run" in "Provider contract" (2026-10-13). That decision deferred the check of the Earth Engine adapter until PR #75 merged. The user decided on 2026-12-10 to add it to the provider-contract work.
+
+- **Decision:** `GeeRasterAdapter.check_dataset` passes when Earth Engine is initialized, or when `init_gee()` finds a key file. Otherwise it raises the `FileNotFoundError` of `init_gee()`, with the same message. It sends no request and reads no key.
+- **Reason:**
+  - The check uses the same conditions as the start of Earth Engine on first use (`_ensure_gee_init`). So it stops exactly the calls that would fail there, but before any output is written.
+  - The hosted web app initializes Earth Engine from the uploaded key before it calls `extract()`, and it has no key file. A check of the key file alone would stop every hosted run.
+  - The error type and the message do not change, so a script that catches the error of a missing key still works. Only the time of the error changes.
+- **Rejected:**
+  - Check only the key file: it stops sessions that the user or the web app initialized.
+  - Initialize Earth Engine in the check, or send a test request: `check_dataset` must send no request, and a new initialization would replace the session of the user.
+  - A `ValueError` that names the output and the dataset: the problem is the environment, not the configuration, and the error type would change for existing scripts.
+- **Consequences:**
+  - A key file that is not a valid key, or that Earth Engine refuses, passes the check. The call then still fails when the first Earth Engine adapter starts: with the error of the key parser for a file that is not a valid key, and with a `RuntimeError` for a key that Earth Engine refuses.
+  - "Error contract" in `docs/coding_guidelines.md` now says `FileNotFoundError` for a missing credentials file. The error type for a missing SDK is still not decided.

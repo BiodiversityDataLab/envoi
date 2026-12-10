@@ -4,7 +4,8 @@
 This collects, in one place:
 
 * GEE SDK initialisation (only when Earth Engine is not yet initialized) and
-  session-pool tuning (once per process).
+  session-pool tuning (once per process), and the pre-flight check that
+  Earth Engine can start (``_check_gee_can_start``).
 * Collection timestamp fetching and nearest / contains date selection,
   with the per-point fallback that selects an own image near the centre day.
 * Derived-band registration (slope, aspect, ...) and computation.
@@ -107,6 +108,28 @@ def _ensure_gee_init() -> None:
     if not _session_pool_patched:
         _patch_ee_session_pool(50)
         _session_pool_patched = True
+
+
+def _check_gee_can_start() -> None:
+    """Check that ``_ensure_gee_init()`` can start Earth Engine, without starting it.
+
+    Earth Engine can start when it is already initialized (by the user, by an
+    earlier run, or by the web app's worker from an uploaded key), or when
+    ``init_gee()`` finds a key file. Sends no request and reads no key.
+    So a key file that is not a valid key, or that Earth Engine refuses,
+    passes this check. The call then fails in ``_ensure_gee_init()``: with
+    the error of the key parser for a file that is not a valid key, and with
+    a ``RuntimeError`` for a key that Earth Engine refuses.
+
+    Raises:
+        FileNotFoundError: Earth Engine is not initialized and no key file is
+            found. The same error as ``init_gee()`` gives.
+    """
+    if ee.data.is_initialized():
+        return
+    from ...auth import _find_credentials_file
+
+    _find_credentials_file()
 
 
 # ---------------------------------------------------------------------------

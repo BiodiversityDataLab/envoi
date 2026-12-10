@@ -128,8 +128,9 @@ Optional SDKs and credentials:
   (`earthengine-api` and `rasterio` are required dependencies, so the built-in adapters import them at module level.)
 - In `check_dataset`, check that the SDK can be imported and that the required credentials exist, without a network request.
   Say in the message what to install or what to set.
-  The error type for a missing SDK or missing credentials in `check_dataset` is not decided yet.
-  The specification of the first provider that needs an SDK or credentials decides it, and updates "Error contract".
+  A missing credentials file raises `FileNotFoundError`: the Earth Engine adapter's check raises the error of `init_gee()`.
+  The error type for a missing SDK, and for credentials that are not a file, is not decided yet.
+  The specification of the first provider that needs them decides it, and updates "Error contract".
 - Read the credentials on first use. Never put credentials in the catalog, the run config, or the metadata sidecar.
 
 Setup, caching, and cleanup:
@@ -276,7 +277,7 @@ Do not extend it without an approved behavior change.
 Error contract:
 - Raise `ValueError` for invalid user input or config, including wrong types. **[Contract]**
   `CatalogError` subclasses `ValueError`. The tests assert this (see `TRY004` in `pyproject.toml`).
-- Raise `FileNotFoundError` for a missing local raster, and `RuntimeError` for an environment problem such as missing credentials.
+- Raise `FileNotFoundError` for a missing local raster or a missing credentials file, and `RuntimeError` for another environment problem, such as credentials that Earth Engine refuses.
 - Chain converted third-party exceptions: `raise ValueError(...) from e`.
 
 An error message must let a user with limited programming experience fix the problem without reading the source.

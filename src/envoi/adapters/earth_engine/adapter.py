@@ -40,6 +40,7 @@ from ..base import _BAND_NAMING_KEY, _PER_BAND_NAMING, BaseAdapter
 from ._image import (
     KNOWN_DERIVED_BANDS,
     _build_image,
+    _check_gee_can_start,
     _count_gap_days,
     _ensure_gee_init,
     _find_nearest_timestamp,
@@ -194,6 +195,28 @@ class GeeRasterAdapter(BaseAdapter):
                     f"{policy!r}. Valid values are: "
                     f"{', '.join(sorted(_COLLECTION_DATE_POLICIES))}."
                 )
+
+    @classmethod
+    def check_dataset(cls, spec: dict, *, context: str) -> None:
+        """Check that Earth Engine can start before ``extract()`` builds any adapter.
+
+        Earth Engine starts when the first adapter is built
+        (``__post_init__`` calls ``_ensure_gee_init``). Without this check, a
+        call without credentials would stop only there: after the datasets
+        before it used time, and after the outputs of earlier run configs
+        were written. Sends no request.
+
+        Args:
+            spec: The merged catalog entry. Not used: the check is the same
+                for every Earth Engine dataset.
+            context: The start of each error message. Not used: the error is
+                the one of ``init_gee()``, which names no dataset.
+
+        Raises:
+            FileNotFoundError: Earth Engine is not initialized and no key file
+                is found (see ``_check_gee_can_start``).
+        """
+        _check_gee_can_start()
 
     # ------------------------------------------------------------------
     # Setup
