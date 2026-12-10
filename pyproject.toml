@@ -58,8 +58,11 @@ keywords = [
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0",
-    "ruff>=0.5.0",
-    "black>=24.3.0",
+    # Pinned on purpose: keep these equal to the revs in .pre-commit-config.yaml,
+    # so local checks, the pre-commit hooks, and CI give the same results.
+    # See "Development setup" in CONTRIBUTING.md.
+    "ruff==0.17.6",
+    "black==26.10.1",
     "build>=1.0.0",
     "twine>=4.0.0",
 ]

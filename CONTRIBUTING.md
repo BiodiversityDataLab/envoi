@@ -33,6 +33,8 @@ pre-commit run --files <path1> <path2>
 pre-commit run --all-files          # run on the whole repo
 ```
 
+The `dev` extra in `pyproject.toml` and `.pre-commit-config.yaml` pin the same versions of `ruff` and `black` on purpose. Local checks, the pre-commit hooks, and CI then give the same results, and a new release cannot change them. Do not update these versions in routine work. If the maintainers decide to update them, change both files in the same commit and run `pre-commit run --all-files`.
+
 ### Earth Engine credentials
 
 Tests marked `gee` need a live Earth Engine service account. Drop the JSON key at `credentials/ee_credentials.json` or set `ENVOI_EE_CREDENTIALS` to its path. See [README.md](README.md#earth-engine-setup) for the full setup. Without credentials you can still run the non-GEE tests.
