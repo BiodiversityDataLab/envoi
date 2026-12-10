@@ -613,22 +613,21 @@ def extract(
                     warnings=warnings_backlog if warnings_backlog else None,
                 )
 
-        elif output_type == "raster":
-            if write_metadata:
-                write_metadata_sidecar(
-                    Path(output_dir) / batch_id,
-                    batch_id,
-                    n_points=len(df_copy),
-                    datasets=dataset_metas,
-                    config={
-                        # Resolved per-dataset settings — see tabular branch above.
-                        "datasets": resolved_datasets,
-                        # Preserve the user's input form: int stays int, list stays list.
-                        "window_size_m": run_settings.user_window_size,
-                        **({"resample_m": resample_m} if resample_m else {}),
-                    },
-                    warnings=warnings_backlog if warnings_backlog else None,
-                )
+        elif output_type == "raster" and write_metadata:
+            write_metadata_sidecar(
+                Path(output_dir) / batch_id,
+                batch_id,
+                n_points=len(df_copy),
+                datasets=dataset_metas,
+                config={
+                    # Resolved per-dataset settings — see tabular branch above.
+                    "datasets": resolved_datasets,
+                    # Preserve the user's input form: int stays int, list stays list.
+                    "window_size_m": run_settings.user_window_size,
+                    **({"resample_m": resample_m} if resample_m else {}),
+                },
+                warnings=warnings_backlog if warnings_backlog else None,
+            )
 
     # For the common single-config "dataframe" run, return the DataFrame itself
     # rather than wrapping it in a {batch_id: df} dict — the caller asked for a
