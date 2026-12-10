@@ -1,6 +1,7 @@
 # src/envoi/extract.py
 from __future__ import annotations
 
+import copy
 import warnings
 from pathlib import Path
 from typing import Any
@@ -11,7 +12,6 @@ from ._config_parsing import (
     RunSettings,
     _as_config_list,
     _parse_run_configs,
-    _resolve_stats_for_dataset,
 )
 from ._filenames import format_id_list
 from ._input_validation import (
@@ -31,9 +31,9 @@ from ._output_assembly import (
     _write_tabular,
 )
 from .adapters import get_adapter
-from .adapters.local_adapter import _resolve_local_raster_settings
+from .adapters.base import REQUIRED_POINT_META_KEYS, BaseAdapter
 from .catalog import BUILTIN_EE_CATALOG, load_catalogs, load_defaults
-from .metadata import write_metadata_sidecar
+from .metadata import summarize_tile_export, write_metadata_sidecar
 from .progress import ProgressCallback, ProgressEvent, ProgressStepCallback
 from .qc import attach_quality_control, split_stats_and_qc, summarize_point_errors
 from .reducers import validate_reducers
@@ -136,14 +136,21 @@ def extract(
             },
         }
 
+    These are the only keys. Any other key, in the run config or in its
+    ``settings``, raises ``ValueError`` that lists the allowed keys, because
+    an ignored key would silently change the run. ``datasets`` must be a list.
+
     Each item inside ``datasets`` can take three shapes:
 
     - A plain dataset name (string) — uses the catalog's default bands.
     - A shorthand single-key dict ``{"sen2": ["B4", "B8"]}`` — the list is a
       unified band list. Names recognised as derived (currently ``"slope"``
       and ``"aspect"``) are split out internally and computed from the
-      dataset's first band; the rest are selected as source bands. The
-      override **replaces** the catalog's bands for this run only.
+      dataset's first band; the rest are selected as source bands. A derived
+      band that the dataset's data source cannot compute raises
+      ``ValueError`` (today only Earth Engine datasets compute derived
+      bands). The override **replaces** the catalog's bands for this run
+      only.
     - A full-form single-key dict ``{"sen2": {"bands": ["B4", "B8"]}}`` —
       reserved for future per-call settings; today only ``"bands"`` is
       accepted.
@@ -299,9 +306,10 @@ def extract(
 
     # Parse and validate the settings of every run config before the first
     # adapter is built. ValueError is raised for any missing or invalid setting,
-    # and for two run configs with the same batch_id. An error in a later run
-    # config then stops the call before earlier outputs are written or any
-    # Earth Engine quota is used.
+    # for a setting that the adapter of a dataset does not support (by its
+    # capability declarations), and for two run configs with the same
+    # batch_id. An error in a later run config then stops the call before
+    # earlier outputs are written or any Earth Engine quota is used.
     all_run_settings = _parse_run_configs(output_configs, defaults, catalog_datasets)
 
     # A tabular output adds statistic and QC columns named after each dataset
@@ -335,18 +343,19 @@ def extract(
         quoted_batch_ids = ", ".join(f"'{batch_id}'" for batch_id in raster_batch_ids)
         _validate_sample_ids(df["id"], id_column, context=f"Output {quoted_batch_ids}")
 
-    # Check the CRS and nodata settings of every local raster, with the bands
-    # that each run config selects, before the first adapter is built. A
-    # catalog `nodata` or `crs` that conflicts with the file, or a file
-    # without any CRS, then stops the call before any output is written.
+    # Run the pre-flight check of each dataset's adapter
+    # (BaseAdapter.check_dataset) for every dataset of every run config, with
+    # the bands that the run config selects, before the first adapter is
+    # built. Each adapter checks there what it can check without a data
+    # request. A failed check then stops the call before any output is
+    # written or any quota is used.
     for run_settings in all_run_settings:
         for dataset, band_overrides in run_settings.datasets:
             merged_config = {**catalog_datasets[dataset], **(band_overrides or {})}
-            if merged_config.get("data_source") == "local":
-                _resolve_local_raster_settings(
-                    merged_config,
-                    context=f"Output '{run_settings.batch_id}': dataset '{dataset}'",
-                )
+            get_adapter(merged_config["data_source"]).check_dataset(
+                merged_config,
+                context=f"Output '{run_settings.batch_id}': dataset '{dataset}'",
+            )
 
     for run_settings in all_run_settings:
         df_copy = df.copy()
@@ -378,134 +387,154 @@ def extract(
         all_stat_columns: list[str] = []
 
         for dataset, band_overrides in datasets:
-            # Look up the dataset's catalog entry once; both processing modes need it.
-            dataset_config = catalog_datasets[dataset]
+            # Build a fresh shallow-merged config, so that the per-call
+            # band_overrides replace the catalog values for this run only. The
+            # catalog dict itself is not changed, so repeat calls stay
+            # isolated. The adapter and the dataset metadata use this config.
+            merged_config = {**catalog_datasets[dataset], **(band_overrides or {})}
 
-            for window_size in window_sizes:
-                # Dispatch to the mode-specific helper. Each helper owns adapter
-                # instantiation, data fetching, and per-dataset metadata assembly
-                # for one (dataset, window_size) pair.
+            # Build one adapter for the dataset, and use it for every window
+            # size. Its setup (for example the Earth Engine asset lookup, or
+            # the open file of a local raster) and its caches then serve all
+            # windows, so an adapter must not cache anything that depends on
+            # the window size. The `with` block calls close() once, after the
+            # last window, also when a window raises.
+            adapter_class = get_adapter(merged_config["data_source"])
+            with adapter_class(merged_config) as adapter:
+                for window_size in window_sizes:
+                    # Dispatch to the mode-specific helper. Each helper owns data
+                    # fetching with the adapter, the checks of the adapter results,
+                    # and per-dataset metadata assembly for one (dataset,
+                    # window_size) pair.
 
-                if output_type == "tabular":
-                    (
-                        df_copy,
-                        dataset_meta,
-                        dataset_stat_columns,
-                        dataset_qc_columns,
-                        quality_key,
-                        reducer_warning,
-                        failed_point_warning,
-                        far_image_warning,
-                    ) = _process_dataset_tabular(
-                        df_copy,
-                        dataset,
-                        dataset_config,
-                        run_settings,
-                        dates,
-                        window_size,
-                        band_overrides=band_overrides,
-                        write_metadata=write_metadata,
-                        quiet=quiet,
-                        progress_callback=_make_progress_step_callback(
-                            callback=progress_callback,
-                            batch_id=batch_id,
-                            dataset=dataset,
-                            window_size_m=window_size,
-                            mode=output_type,
-                            unit="pt",
-                        ),
-                    )
-                    all_stat_columns.extend(dataset_stat_columns)
-                    all_qc_columns.extend(dataset_qc_columns)
-                    # Record the reducer/data_type mismatch (if any) in the
-                    # per-dataset warnings backlog. The message is identical
-                    # across windows for the same dataset, so a dict
-                    # assignment naturally deduplicates repeat windows.
-                    if reducer_warning:
-                        warnings_backlog[f"reducer_{dataset}"] = reducer_warning
-                    # One failed-point warning per (dataset, window) batch. The
-                    # key ends like the batch's QC columns and quality summary:
-                    # "200m", or "point" for a point-only run.
-                    if failed_point_warning:
-                        warnings_backlog[f"failed_{dataset}_{quality_key}"] = failed_point_warning
-                    # One warning per (dataset, window) batch about images far
-                    # from the sample dates, with the same key ending.
-                    if far_image_warning:
-                        warnings_backlog[f"far_image_{dataset}_{quality_key}"] = far_image_warning
+                    if output_type == "tabular":
+                        (
+                            df_copy,
+                            dataset_meta,
+                            dataset_stat_columns,
+                            dataset_qc_columns,
+                            quality_key,
+                            reducer_warning,
+                            failed_point_warning,
+                            far_image_warning,
+                        ) = _process_dataset_tabular(
+                            df_copy,
+                            dataset,
+                            adapter,
+                            merged_config,
+                            run_settings,
+                            dates,
+                            window_size,
+                            write_metadata=write_metadata,
+                            quiet=quiet,
+                            progress_callback=_make_progress_step_callback(
+                                callback=progress_callback,
+                                batch_id=batch_id,
+                                dataset=dataset,
+                                window_size_m=window_size,
+                                mode=output_type,
+                                unit="pt",
+                            ),
+                        )
+                        all_stat_columns.extend(dataset_stat_columns)
+                        all_qc_columns.extend(dataset_qc_columns)
+                        # Record the reducer/data_type mismatch (if any) in the
+                        # per-dataset warnings backlog. The message is identical
+                        # across windows for the same dataset, so a dict
+                        # assignment naturally deduplicates repeat windows.
+                        if reducer_warning:
+                            warnings_backlog[f"reducer_{dataset}"] = reducer_warning
+                        # One failed-point warning per (dataset, window) batch. The
+                        # key ends like the batch's QC columns and quality summary:
+                        # "200m", or "point" for a point-only run.
+                        if failed_point_warning:
+                            warnings_backlog[f"failed_{dataset}_{quality_key}"] = (
+                                failed_point_warning
+                            )
+                        # One warning per (dataset, window) batch about images far
+                        # from the sample dates, with the same key ending.
+                        if far_image_warning:
+                            warnings_backlog[f"far_image_{dataset}_{quality_key}"] = (
+                                far_image_warning
+                            )
 
-                # In raster mode, the helper exports a folder of GeoTIFF tiles
-                # and returns the path plus the per-dataset metadata dict. With
-                # multiple windows the filename suffix keeps each window's
-                # tiles distinct inside the same dataset folder.
-                elif output_type == "raster":
-                    tiles_root = Path(output_dir) / batch_id
-                    suffix = f"{window_size}m" if is_multi_window else None
-                    (
-                        tiles_path,
-                        dataset_meta,
-                        failed_point_warning,
-                        far_image_warning,
-                    ) = _process_dataset_raster(
-                        dataset,
-                        dataset_config,
-                        run_settings,
-                        dates,
-                        window_size,
-                        lats=df_copy.lat,
-                        lons=df_copy.lon,
-                        ids=df_copy["id"].tolist(),
-                        id_column=id_column,
-                        tiles_root=tiles_root,
-                        filename_suffix=suffix,
-                        band_overrides=band_overrides,
-                        write_metadata=write_metadata,
-                        quiet=quiet,
-                        progress_callback=_make_progress_step_callback(
-                            callback=progress_callback,
-                            batch_id=batch_id,
-                            dataset=dataset,
-                            window_size_m=window_size,
-                            mode=output_type,
-                            unit="tile",
-                        ),
-                    )
-                    # Single-window: same key as before. Multi-window: append
-                    # the window so callers can locate each window's tiles.
-                    output_key = (
-                        f"{batch_id}:{dataset}:{window_size}m"
-                        if is_multi_window
-                        else f"{batch_id}:{dataset}"
-                    )
-                    output_paths[output_key] = tiles_path
-                    # One failed-tile warning, and one warning about images
-                    # far from the sample dates, per (dataset, window) batch.
-                    if failed_point_warning:
-                        warnings_backlog[f"failed_{dataset}_{window_size}m"] = failed_point_warning
-                    if far_image_warning:
-                        warnings_backlog[f"far_image_{dataset}_{window_size}m"] = far_image_warning
+                    # In raster mode, the helper exports a folder of GeoTIFF tiles
+                    # and returns the path plus the per-dataset metadata dict. With
+                    # multiple windows the filename suffix keeps each window's
+                    # tiles distinct inside the same dataset folder.
+                    elif output_type == "raster":
+                        tiles_root = Path(output_dir) / batch_id
+                        suffix = f"{window_size}m" if is_multi_window else None
+                        (
+                            tiles_path,
+                            dataset_meta,
+                            failed_point_warning,
+                            far_image_warning,
+                        ) = _process_dataset_raster(
+                            dataset,
+                            adapter,
+                            merged_config,
+                            run_settings,
+                            dates,
+                            window_size,
+                            lats=df_copy.lat,
+                            lons=df_copy.lon,
+                            ids=df_copy["id"].tolist(),
+                            id_column=id_column,
+                            tiles_root=tiles_root,
+                            filename_suffix=suffix,
+                            write_metadata=write_metadata,
+                            quiet=quiet,
+                            progress_callback=_make_progress_step_callback(
+                                callback=progress_callback,
+                                batch_id=batch_id,
+                                dataset=dataset,
+                                window_size_m=window_size,
+                                mode=output_type,
+                                unit="tile",
+                            ),
+                        )
+                        # Single-window: same key as before. Multi-window: append
+                        # the window so callers can locate each window's tiles.
+                        output_key = (
+                            f"{batch_id}:{dataset}:{window_size}m"
+                            if is_multi_window
+                            else f"{batch_id}:{dataset}"
+                        )
+                        output_paths[output_key] = tiles_path
+                        # One failed-tile warning, and one warning about images
+                        # far from the sample dates, per (dataset, window) batch.
+                        if failed_point_warning:
+                            warnings_backlog[f"failed_{dataset}_{window_size}m"] = (
+                                failed_point_warning
+                            )
+                        if far_image_warning:
+                            warnings_backlog[f"far_image_{dataset}_{window_size}m"] = (
+                                far_image_warning
+                            )
 
-                # Merge the per-window metadata into the dataset's accumulator.
-                # First window for a dataset → store as-is (including static
-                # fields like data_source, native_crs). Subsequent windows →
-                # only their quality entries are merged in, since static
-                # fields are identical across windows for the same dataset.
-                if dataset not in dataset_metas:
-                    if is_multi_window and output_type == "raster":
-                        # Wrap the raster quality dict (currently {"tiles": ...})
-                        # under the window key so each window's tile summary
-                        # lands at quality["{window}m"]["tiles"].
-                        existing_quality = dataset_meta.get("quality", {})
-                        dataset_meta["quality"] = {f"{window_size}m": existing_quality}
-                    dataset_metas[dataset] = dataset_meta
-                else:
-                    accumulated_quality = dataset_metas[dataset].setdefault("quality", {})
-                    new_quality = dataset_meta.get("quality", {})
-                    if is_multi_window and output_type == "raster":
-                        accumulated_quality[f"{window_size}m"] = new_quality
+                    # Merge the per-window metadata into the dataset's accumulator.
+                    # First window for a dataset → store as-is (including static
+                    # fields like data_source, native_crs). Subsequent windows →
+                    # only their quality entries are merged in, since static
+                    # fields are identical across windows for the same dataset.
+                    if dataset not in dataset_metas:
+                        if is_multi_window and output_type == "raster":
+                            # Wrap the raster quality dict (currently {"tiles": ...})
+                            # under the window key so each window's tile summary
+                            # lands at quality["{window}m"]["tiles"].
+                            existing_quality = dataset_meta.get("quality", {})
+                            dataset_meta["quality"] = {f"{window_size}m": existing_quality}
+                        dataset_metas[dataset] = dataset_meta
                     else:
-                        # Tabular quality is already keyed by window size, so
-                        # merging dicts gives the right structure for free.
-                        accumulated_quality.update(new_quality)
+                        accumulated_quality = dataset_metas[dataset].setdefault("quality", {})
+                        new_quality = dataset_meta.get("quality", {})
+                        if is_multi_window and output_type == "raster":
+                            accumulated_quality[f"{window_size}m"] = new_quality
+                        else:
+                            # Tabular quality is already keyed by window size, so
+                            # merging dicts gives the right structure for free.
+                            accumulated_quality.update(new_quality)
 
         # --- after all datasets processed for this run, write outputs and metadata ---
 
@@ -613,27 +642,27 @@ def extract(
 def _process_dataset_tabular(
     df: pd.DataFrame,
     dataset: str,
-    dataset_config: dict,
+    adapter: BaseAdapter,
+    merged_config: dict,
     run_settings: RunSettings,
     dates: list | None,
     window_size: int,
-    band_overrides: dict[str, Any] | None = None,
     write_metadata: bool = True,
     quiet: bool = False,
     progress_callback: ProgressStepCallback | None = None,
 ) -> tuple[pd.DataFrame, dict, list[str], list[str], str, str | None, str | None, str | None]:
     """Fetch stats and QC columns for one dataset/window pair in tabular mode.
 
-    Owns adapter instantiation, statistic computation, QC column assembly,
-    and per-dataset metadata construction for a single window size. The
-    caller is responsible for looping over multiple window sizes and merging
-    the resulting metadata dicts.
+    Owns statistic computation, the checks of the adapter results, QC column
+    assembly, and per-dataset metadata construction for a single window size.
+    The caller builds ``adapter`` once for the dataset and uses it for every
+    window size, loops over the window sizes, merges the resulting metadata
+    dicts, and closes the adapter.
 
-    `band_overrides` is a dict of per-call settings (`bands`, `derived_bands`
-    when the list has derived bands, and the mark `band_naming`, see
-    ``_normalize_dataset_entry``) that replace the catalog values before
-    adapter instantiation. The catalog dict itself is never mutated — the
-    override is shallow-merged into a fresh dict per call.
+    ``merged_config`` is the dataset's catalog entry merged with the run
+    config's per-call settings (`bands`, `derived_bands` when the list has
+    derived bands, and the mark `band_naming`, see
+    ``_normalize_dataset_entry``): the config that ``adapter`` was built from.
 
     ``write_metadata`` tells whether ``extract()`` writes the QC table, so
     that the warnings name a place where the errors and the image dates are.
@@ -654,86 +683,84 @@ def _process_dataset_tabular(
     The caller threads the warnings into the metadata sidecar's ``warnings`` section.
 
     Raises ``RuntimeError`` when every point of the batch failed (see
-    :func:`_raise_if_every_point_failed`).
+    :func:`_raise_if_every_point_failed`), and when a result of the adapter
+    breaks the adapter result contract (see :func:`_check_adapter_result`).
     """
-    # Build a fresh shallow-merged config so per-call band_overrides replace the
-    # catalog values for this run only. The catalog dict itself is not
-    # mutated, so concurrent runs / repeat calls remain isolated.
-    merged_config = {**dataset_config, **(band_overrides or {})}
+    # The reducer list of this dataset, which config parsing resolved
+    # from the dataset's data_type and checked against the adapter's
+    # supported reducers. For typed-dict statistics configs, a continuous
+    # dataset uses the "continuous" list and a categorical dataset uses
+    # "categorical". For flat-list configs both keys map to the same list.
+    data_type = merged_config.get("data_type")
+    resolved_stats = run_settings.stats_by_dataset[dataset]
 
-    # Instantiate the adapter from the dataset's declared data_source
-    # (earth_engine or local). The adapter encapsulates all source-specific
-    # fetching and validation logic. The `with` block guarantees that any
-    # adapter-held resources (e.g. an open rasterio dataset) are released
-    # even if the per-point batch raises mid-flight.
-    AdapterClass = get_adapter(merged_config["data_source"])
-    with AdapterClass(merged_config) as adapter:
-        # Select the reducer list appropriate for this dataset's data_type.
-        # For typed-dict statistics configs, a continuous dataset uses the
-        # "continuous" list and a categorical dataset uses "categorical".
-        # For flat-list configs both keys map to the same list, so the result
-        # is unchanged from the previous behaviour.
-        data_type = merged_config.get("data_type")
-        resolved_stats = _resolve_stats_for_dataset(
-            data_type, run_settings.stats, dataset, run_settings.batch_id
-        )
+    # Flag reducer/data_type mismatches (e.g. `mean` on a categorical
+    # raster, or `class_count` on a continuous one). The message is
+    # emitted via warnings.warn inside validate_reducers and also
+    # returned here so the caller can persist it in the metadata
+    # sidecar alongside the date / CRS warnings.
+    reducer_warning = validate_reducers(resolved_stats, data_type, dataset)
 
-        # Flag reducer/data_type mismatches (e.g. `mean` on a categorical
-        # raster, or `class_count` on a continuous one). The message is
-        # emitted via warnings.warn inside validate_reducers and also
-        # returned here so the caller can persist it in the metadata
-        # sidecar alongside the date / CRS warnings.
-        reducer_warning = validate_reducers(resolved_stats, data_type, dataset)
+    # Ask the adapter to compute all requested statistics for every sample.
+    # Returns a list of (stats_dict, meta_dict) — one tuple per row in df.
+    # progress_desc is shown in the per-point tqdm bar so the user can tell at
+    # a glance which dataset/window the bar belongs to when several run in series.
+    stats_results = adapter.fetch_stats_batch(
+        df.lat,
+        df.lon,
+        window_size,
+        resolved_stats,
+        dates=dates,
+        progress_desc=f"{dataset} | {window_size}m | tabular",
+        disable_progress=quiet,
+        progress_callback=progress_callback,
+    )
+    # Check the shape of the result before it is used: one (stats, meta)
+    # pair for each row of df, and the QC keys in each meta dict.
+    _check_adapter_result(
+        adapter, "fetch_stats_batch", stats_results, dataset=dataset, n_points=len(df)
+    )
 
-        # Ask the adapter to compute all requested statistics for every sample.
-        # Returns a list of (stats_dict, meta_dict) — one tuple per row in df.
-        # progress_desc is shown in the per-point tqdm bar so the user can tell at
-        # a glance which dataset/window the bar belongs to when several run in series.
-        stats_results = adapter.fetch_stats_batch(
-            df.lat,
-            df.lon,
-            window_size,
-            resolved_stats,
-            dates=dates,
-            progress_desc=f"{dataset} | {window_size}m | tabular",
-            disable_progress=quiet,
-            progress_callback=progress_callback,
-        )
+    # Split the (stat, meta) tuples so meta_list can feed QC and dataset metadata.
+    meta_list = [meta for _, meta in stats_results]
 
-        # Split the (stat, meta) tuples so meta_list can feed QC and dataset metadata.
-        meta_list = [meta for _, meta in stats_results]
+    # A failed point has "error" in its meta dict. When every point of the
+    # batch failed, stop the run now, with the real error.
+    batch_label = _failed_point_batch_label(resolved_stats, window_size)
+    _raise_if_every_point_failed(meta_list, dataset=dataset, batch_label=batch_label)
 
-        # A failed point has "error" in its meta dict. When every point of the
-        # batch failed, stop the run now, with the real error.
-        batch_label = _failed_point_batch_label(resolved_stats, window_size)
-        _raise_if_every_point_failed(meta_list, dataset=dataset, batch_label=batch_label)
+    # Append stat columns to the output DataFrame based on the keys in
+    # stats_results, and assign values accordingly.
+    df, stat_column_names = _append_stat_columns(df, dataset, window_size, stats_results)
 
-        # Append stat columns to the output DataFrame based on the keys in
-        # stats_results, and assign values accordingly.
-        df, stat_column_names = _append_stat_columns(df, dataset, window_size, stats_results)
+    # Attach per-row QC columns and capture the coverage summary used below
+    # when assembling the per-dataset metadata dict.
+    df, quality_key, coverage_summary, qc_column_names = attach_quality_control(
+        df,
+        meta_list=meta_list,
+        dataset_name=dataset,
+        reducer_names=resolved_stats,
+        window_size_m=window_size,
+        min_coverage_pct=run_settings.min_coverage,
+    )
 
-        # Attach per-row QC columns and capture the coverage summary used below
-        # when assembling the per-dataset metadata dict.
-        df, quality_key, coverage_summary, qc_column_names = attach_quality_control(
-            df,
-            meta_list=meta_list,
-            dataset_name=dataset,
-            reducer_names=resolved_stats,
-            window_size_m=window_size,
-            min_coverage_pct=run_settings.min_coverage,
-        )
-
-        # Adapter assembles quality stats and date-selection info (GEE) into
-        # one per-dataset dict. The quality dict is keyed by window_size (or
-        # "point") so multiple window sizes can coexist within the same dataset
-        # metadata when the caller loops and merges across windows.
-        # Pass the merged spec (catalog + band_overrides) so the metadata reflects
-        # the resolved bands the user actually ran with.
-        dataset_meta = adapter.build_dataset_meta(
-            merged_config,
-            meta_list=meta_list,
-            quality={quality_key: coverage_summary},
-        )
+    # Adapter assembles quality stats and date-selection info (GEE) into
+    # one per-dataset dict. The quality dict is keyed by window_size (or
+    # "point") so multiple window sizes can coexist within the same dataset
+    # metadata when the caller loops and merges across windows.
+    # Pass the merged spec (catalog + band_overrides) so the metadata reflects
+    # the resolved bands the user actually ran with.
+    dataset_meta = adapter.build_dataset_meta(
+        merged_config,
+        meta_list=meta_list,
+        quality={quality_key: coverage_summary},
+    )
+    _check_adapter_result(adapter, "build_dataset_meta", dataset_meta, dataset=dataset)
+    # A deep copy: one adapter serves every window size, and extract() adds
+    # keys to this dict and merges the later windows into it. A dict that the
+    # adapter keeps and returns again would otherwise lose the summary of an
+    # earlier window, or contain itself.
+    dataset_meta = copy.deepcopy(dataset_meta)
 
     # Warn once when some points failed. The QC error column, built by
     # attach_quality_control above, has the error text of each failed point.
@@ -789,7 +816,8 @@ def _process_dataset_tabular(
 
 def _process_dataset_raster(
     dataset: str,
-    dataset_config: dict,
+    adapter: BaseAdapter,
+    merged_config: dict,
     run_settings: RunSettings,
     dates: list | None,
     window_size: int,
@@ -800,7 +828,6 @@ def _process_dataset_raster(
     id_column: str,
     tiles_root: Path,
     filename_suffix: str | None = None,
-    band_overrides: dict[str, Any] | None = None,
     write_metadata: bool = True,
     quiet: bool = False,
     progress_callback: ProgressStepCallback | None = None,
@@ -814,9 +841,9 @@ def _process_dataset_raster(
     ``id_column`` is the caller's own name for the sample-ID column; it becomes
     the join key in the tile manifest written alongside the tiles.
 
-    `band_overrides` is a dict of per-call settings (`bands`, `derived_bands`,
-    and `band_naming`) that replace the catalog values before adapter
-    instantiation. See `_process_dataset_tabular` for details.
+    The caller builds ``adapter`` once for the dataset from ``merged_config``
+    (the catalog entry merged with the per-call settings, see
+    `_process_dataset_tabular`), uses it for every window size, and closes it.
 
     ``write_metadata`` tells whether ``extract()`` writes the metadata
     sidecar, so that the warning about images far from the sample dates names
@@ -827,57 +854,64 @@ def _process_dataset_raster(
     batch, or ``None`` when no tile failed. ``far_image_warning`` is the
     warning about points that used an image far from their sample date (see
     :func:`_warn_about_far_images`), or ``None``. Raises ``RuntimeError`` when
-    every tile of the batch failed (see :func:`_raise_if_every_point_failed`).
+    every tile of the batch failed (see :func:`_raise_if_every_point_failed`),
+    and when a result of the adapter breaks the adapter result contract (see
+    :func:`_check_adapter_result`).
+
+    This helper, not the adapter, adds the tile summary ``quality["tiles"]``
+    to ``dataset_meta``, so that it is the same for every adapter.
     """
-    # Build a fresh shallow-merged config so per-call band_overrides replace the
-    # catalog values without mutating the catalog dict.
-    merged_config = {**dataset_config, **(band_overrides or {})}
+    # Ask the adapter to export a tile per sample, writing GeoTIFFs under
+    # tiles_root / dataset / ... and returning the paths it wrote.
+    # progress_desc is shown in the per-tile tqdm bar so the user can tell at
+    # a glance which dataset/window the bar belongs to when several run in series.
+    tile_results = adapter.export_tiles(
+        lats,
+        lons,
+        window_size,
+        tiles_root,
+        ids=ids,
+        dates=dates,
+        dataset_name=dataset,
+        resample_m=run_settings.resample_m,
+        filename_suffix=filename_suffix,
+        progress_desc=f"{dataset} | {window_size}m | raster",
+        disable_progress=quiet,
+        progress_callback=progress_callback,
+    )
+    # Check the shape of the result before it is used: one path (or
+    # None) and one meta dict for each point.
+    _check_adapter_result(
+        adapter, "export_tiles", tile_results, dataset=dataset, n_points=len(lats)
+    )
+    exported_paths, meta_list = tile_results
 
-    # Instantiate the adapter from the dataset's declared data_source. The
-    # `with` block guarantees that any adapter-held resources (e.g. an open
-    # rasterio dataset) are released after tile export, even if it raises.
-    AdapterClass = get_adapter(merged_config["data_source"])
-    with AdapterClass(merged_config) as adapter:
-        # Ask the adapter to export a tile per sample, writing GeoTIFFs under
-        # tiles_root / dataset / ... and returning the paths it wrote.
-        # progress_desc is shown in the per-tile tqdm bar so the user can tell at
-        # a glance which dataset/window the bar belongs to when several run in series.
-        exported_paths, meta_list = adapter.export_tiles(
-            lats,
-            lons,
-            window_size,
-            tiles_root,
-            ids=ids,
-            dates=dates,
-            dataset_name=dataset,
-            resample_m=run_settings.resample_m,
-            filename_suffix=filename_suffix,
-            progress_desc=f"{dataset} | {window_size}m | raster",
-            disable_progress=quiet,
-            progress_callback=progress_callback,
-        )
+    # A failed tile has "error" in its meta dict. When every tile of the
+    # batch failed, stop the run now, with the real error.
+    _raise_if_every_point_failed(meta_list, dataset=dataset, batch_label=f"window {window_size} m")
 
-        # A failed tile has "error" in its meta dict. When every tile of the
-        # batch failed, stop the run now, with the real error.
-        _raise_if_every_point_failed(
-            meta_list, dataset=dataset, batch_label=f"window {window_size} m"
-        )
+    # Adapter assembles the per-dataset metadata dict, including the
+    # tile CRS of the points. Pass the merged spec so the metadata
+    # reflects the resolved bands the user actually ran with.
+    dataset_meta = adapter.build_dataset_meta(
+        merged_config,
+        meta_list=meta_list,
+        lats=lats,
+        lons=lons,
+    )
+    _check_adapter_result(adapter, "build_dataset_meta", dataset_meta, dataset=dataset)
+    # A deep copy, as in _process_dataset_tabular: this helper and extract()
+    # add keys to the dict, and extract() merges the later windows into it.
+    dataset_meta = copy.deepcopy(dataset_meta)
 
-        # Adapter assembles the full per-dataset metadata dict, including
-        # per-tile export info (paths, bounds, CRS). Pass the merged spec so
-        # the metadata reflects the resolved bands the user actually ran with.
-        dataset_meta = adapter.build_dataset_meta(
-            merged_config,
-            meta_list=meta_list,
-            exported_paths=exported_paths,
-            lats=lats,
-            lons=lons,
-        )
-
-    # Count the failed tiles and list their IDs in the tile summary. The
-    # adapter has no IDs. tiles.n_failed keeps its meaning: the number of
-    # tiles not exported for any reason, failed tiles included.
-    dataset_meta["quality"]["tiles"].update(summarize_point_errors(meta_list, ids))
+    # The tile summary, the same for every adapter: the numbers of exported
+    # and not exported tiles, and the failed tiles with their IDs (the
+    # adapter has no IDs). tiles.n_failed counts the tiles not exported for
+    # any reason, failed tiles included. quality is the last key of the
+    # dataset's entry.
+    tile_summary = summarize_tile_export(exported_paths, len(lats))
+    tile_summary.update(summarize_point_errors(meta_list, ids))
+    dataset_meta["quality"] = {"tiles": tile_summary}
 
     # Write the manifest that maps each input row to the tile it produced.
     # Sample IDs containing characters that are not portable across operating
@@ -976,6 +1010,129 @@ def _write_tile_manifest(
     dataset_tiles_dir.mkdir(parents=True, exist_ok=True)
     manifest_dataframe.to_csv(manifest_path, index=False)
     return manifest_path
+
+
+def _check_adapter_result(
+    adapter: BaseAdapter,
+    method_name: str,
+    result: Any,
+    *,
+    dataset: str,
+    n_points: int | None = None,
+) -> None:
+    """Raise RuntimeError when the result of an adapter call breaks the result contract.
+
+    The mode helpers call this directly after each adapter call, before they
+    use the result. Without the check, a result with too few items would put
+    values in the wrong rows without notice, or fail later with an error far
+    from its cause. :func:`_find_result_contract_break` applies the rules.
+
+    Args:
+        adapter: The adapter that returned ``result``, for the message.
+        method_name: The adapter call: ``"fetch_stats_batch"``,
+            ``"export_tiles"``, or ``"build_dataset_meta"``.
+        result: The value that the call returned.
+        dataset: The dataset name, for the message.
+        n_points: The number of points that the call received. Not used for
+            ``"build_dataset_meta"``.
+
+    Raises:
+        RuntimeError: The result breaks a rule. The message names the
+            dataset, the adapter class, the call, and the rule, and says that
+            the problem is a bug in the adapter.
+    """
+    broken_rule = _find_result_contract_break(method_name, result, n_points)
+    if broken_rule is None:
+        return
+    raise RuntimeError(
+        f"Dataset '{dataset}': {method_name} of the adapter {type(adapter).__qualname__} "
+        f"returned a result that breaks the adapter result contract: {broken_rule}. "
+        f"This is a bug in the adapter, not a problem with your input table or run "
+        f"config. Please report it to the envoi developers."
+    )
+
+
+def _find_result_contract_break(method_name: str, result: Any, n_points: int | None) -> str | None:
+    """Return the rule of the adapter result contract that ``result`` breaks, or None.
+
+    The rules ("Result contract" in the ``BaseAdapter`` docstring):
+
+    - ``fetch_stats_batch``: a list or tuple with ``n_points`` items. Each
+      item is a pair (a tuple or list of two items) of dicts
+      ``(stats, meta)``, and each meta dict has every key of
+      ``REQUIRED_POINT_META_KEYS``.
+    - ``export_tiles``: a pair ``(paths, meta_list)`` of lists or tuples
+      with ``n_points`` items each. Each path is a ``pathlib.Path`` or None,
+      and each meta is a dict.
+    - ``build_dataset_meta``: a dict.
+
+    The text names the rule and the first item that breaks it, with types,
+    not values: a meta dict can hold large arrays.
+    """
+    if method_name == "fetch_stats_batch":
+        if not isinstance(result, (list, tuple)):
+            return f"it must return a list, but returned a {type(result).__name__}"
+        if len(result) != n_points:
+            return (
+                f"it must return one (stats, meta) pair for each point, but returned "
+                f"{len(result)} item(s) for {n_points} point(s)"
+            )
+        for index, item in enumerate(result):
+            if not isinstance(item, (list, tuple)) or len(item) != 2:
+                item_length = f" of {len(item)} item(s)" if isinstance(item, (list, tuple)) else ""
+                return (
+                    f"each item must be a (stats, meta) pair, but item {index} is a "
+                    f"{type(item).__name__}{item_length}"
+                )
+            stats, meta = item
+            if not isinstance(stats, dict) or not isinstance(meta, dict):
+                return (
+                    f"each item must be a pair of two dicts, but item {index} is a pair of "
+                    f"{type(stats).__name__} and {type(meta).__name__}"
+                )
+            missing_keys = [key for key in REQUIRED_POINT_META_KEYS if key not in meta]
+            if missing_keys:
+                return (
+                    f"each meta dict must have the keys {list(REQUIRED_POINT_META_KEYS)}, but "
+                    f"the meta dict of item {index} has no {missing_keys}"
+                )
+        return None
+
+    if method_name == "export_tiles":
+        if not isinstance(result, (list, tuple)) or len(result) != 2:
+            result_length = (
+                f" of {len(result)} item(s)" if isinstance(result, (list, tuple)) else ""
+            )
+            return (
+                f"it must return a pair (paths, meta_list), but returned a "
+                f"{type(result).__name__}{result_length}"
+            )
+        paths, meta_list = result
+        for list_name, values in (("paths", paths), ("meta_list", meta_list)):
+            if not isinstance(values, (list, tuple)):
+                return f"{list_name} must be a list, but is a {type(values).__name__}"
+            if len(values) != n_points:
+                return (
+                    f"{list_name} must have one entry for each point, but has "
+                    f"{len(values)} for {n_points} point(s)"
+                )
+        for index, path in enumerate(paths):
+            if path is not None and not isinstance(path, Path):
+                return (
+                    f"each path must be a pathlib.Path or None, but path {index} is a "
+                    f"{type(path).__name__}"
+                )
+        for index, tile_meta in enumerate(meta_list):
+            if not isinstance(tile_meta, dict):
+                return f"each meta must be a dict, but meta {index} is a {type(tile_meta).__name__}"
+        return None
+
+    if method_name == "build_dataset_meta":
+        if not isinstance(result, dict):
+            return f"it must return a dict, but returned a {type(result).__name__}"
+        return None
+
+    raise ValueError(f"No result contract for the adapter call {method_name!r}.")
 
 
 def _failed_point_batch_label(reducer_names: list[str], window_size: int) -> str:

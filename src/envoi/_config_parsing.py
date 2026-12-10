@@ -12,28 +12,36 @@ Public surface re-imported by ``extract.py``:
   with :func:`_parse_run_config` and reject batch_id values whose output
   files or folders would collide.
 * :func:`_parse_run_config` — turn one raw config dict into RunSettings,
-  raising ValueError for any malformed setting.
-* :func:`_resolve_stats_for_dataset` — pick the right reducer list for a
-  dataset based on its catalog data_type.
+  raising ValueError for any malformed setting or unknown key.
 * :func:`_as_config_list` — load YAML (if given a path) and normalize the
-  result into a list of output config dicts.
+  result into a list of output config dicts, rejecting an item that is not
+  a mapping.
 
 Most other helpers (``_normalize_dataset_entry``, ``_validate_*``,
-``_parse_statistics``, ``_load_yaml``) are private to this file.
+``_parse_statistics``, ``_resolve_stats_for_dataset``, ``_load_yaml``) are
+private to this file.
+
+The checks against the capability declarations of each dataset's adapter
+(output types, reducers, derived bands) read the adapter class from the
+registry in ``envoi.adapters``. They build no adapter.
 """
 
 from __future__ import annotations
 
+import difflib
 import math
 import numbers
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
 import yaml
 
 from ._filenames import describe_unsafe_path_component, is_safe_path_component
-from .adapters.earth_engine import KNOWN_DERIVED_BANDS
-from .adapters.earth_engine.adapter import _BAND_NAMING_KEY, _PER_BAND_NAMING
+from .adapters import all_computable_derived_bands, get_adapter
+from .adapters.base import _BAND_NAMING_KEY, _PER_BAND_NAMING
+from .catalog import _DATA_TYPES
+from .reducers import KNOWN_REDUCERS
 
 # Keys allowed inside the full-form dict value
 # (e.g. {"sen2": {"bands": [...]}}). Adding more per-call band_overrides in the
@@ -41,36 +49,19 @@ from .adapters.earth_engine.adapter import _BAND_NAMING_KEY, _PER_BAND_NAMING
 # entry-normalization helper below.
 _ALLOWED_OVERRIDE_KEYS = frozenset({"bands"})
 
-# Recognised data_type values for the statistics dispatch. A dataset whose
-# data_type doesn't match one of these falls back to "continuous" — the
-# common case for ecological rasters that don't bother declaring a type.
-_VALID_STAT_TYPES = frozenset({"continuous", "categorical"})
-
-# Every reducer name extract() will accept. The set is closed because each
-# name maps to a specific server-side reducer (in the GEE adapter) or a
-# Python-side reducer (in the local adapter); an unknown name would silently
-# produce no output, so we surface it early as a validation error instead.
-_ALL_KNOWN_REDUCERS = frozenset(
+# The keys of one run config, and the keys of its `settings` mapping:
+# exactly the keys that _parse_run_config reads. Any other key is rejected,
+# because an ignored key, for example a typing error in `window_size_m`,
+# would give a silently different run.
+_RUN_CONFIG_KEYS = frozenset({"batch_id", "datasets", "settings"})
+_SETTINGS_KEYS = frozenset(
     {
-        "mean",
-        "median",
-        "min",
-        "max",
-        "sum",
-        "std",
-        "var",
-        "count",
-        "mode",
-        "point",
-        "class_count",
-        "class_fraction",
-        "q05",
-        "q10",
-        "q25",
-        "q50",
-        "q75",
-        "q90",
-        "q95",
+        "output_type",
+        "output_file_format",
+        "min_coverage_pct",
+        "statistics",
+        "window_size_m",
+        "resample_m",
     }
 )
 
@@ -95,9 +86,14 @@ class RunSettings:
     min_coverage: float  # 0–100 — threshold for low-coverage QC flag
     # Normalized stats dict: {"continuous": [...], "categorical": [...]}.
     # A flat list from the user is normalized to identical lists on both keys.
-    # Downstream code calls _resolve_stats_for_dataset() to pick the right list
-    # per dataset rather than reading this dict directly.
+    # Downstream code reads the list of each dataset from `stats_by_dataset`
+    # rather than reading this dict directly.
     stats: dict[str, list[str]]
+    # The reducer list of each dataset of a tabular output, keyed by dataset
+    # name: the `stats` list of the dataset's data_type (see
+    # _resolve_stats_for_dataset). Every reducer is in the `supported_reducers`
+    # of the dataset's adapter. Empty for raster output.
+    stats_by_dataset: dict[str, list[str]]
     # Original user-supplied form (flat list or typed dict), stored verbatim
     # so the metadata sidecar round-trips it without normalizing it away.
     user_stats: list | dict[str, list[str]]
@@ -116,9 +112,10 @@ def _normalize_dataset_entry(
       * A plain string  -> ("name", {})
       * Shorthand dict  -> {"name": [bands...]}
                           where the list is a unified band list (source +
-                          derived bands mixed). Names recognised as derived
-                          (KNOWN_DERIVED_BANDS) are split into the
-                          `derived_bands` override; the rest go to `bands`.
+                          derived bands mixed). Names that a registered
+                          adapter can compute (all_computable_derived_bands)
+                          are split into the `derived_bands` override; the
+                          rest go to `bands`.
       * Full-form dict  -> {"name": {"bands": [...]}}
                           where the inner dict accepts the keys listed in
                           `_ALLOWED_OVERRIDE_KEYS`. Reserved for future
@@ -128,12 +125,12 @@ def _normalize_dataset_entry(
     empty list when the list has only derived bands (``{"dem": ["aspect"]}``
     then gives only the aspect band, not the catalog's source band too). The
     band_overrides of a band list also get the mark ``band_naming: "per_band"``
-    (``_BAND_NAMING_KEY`` of the Earth Engine adapter), so the Earth Engine
-    output columns are named after the bands, also for one band. The local
-    adapter names the columns of every band list after the bands anyway.
+    (``_BAND_NAMING_KEY`` in ``adapters/base.py``), so the output columns are
+    named after the bands, also for one band.
 
-    Raises ValueError for any malformed entry or unknown dataset name, so a
-    single ``except ValueError`` covers every config-shape failure mode.
+    Raises ValueError for any malformed entry or unknown dataset name, and for
+    a derived band that the dataset's adapter does not compute, so a single
+    ``except ValueError`` covers every config-shape failure mode.
     """
     # ---- shape 1: plain string ----
     if isinstance(entry, str):
@@ -212,20 +209,31 @@ def _normalize_dataset_entry(
 
     # Split the unified list into source bands and derived bands. Order is
     # preserved within each side so the resulting output band order matches
-    # what the user wrote.
-    derived_bands = [b for b in unified_bands if b in KNOWN_DERIVED_BANDS]
-    source_bands = [b for b in unified_bands if b not in KNOWN_DERIVED_BANDS]
+    # what the user wrote. A name that any registered adapter can compute
+    # counts as a derived band, also for a dataset whose adapter computes
+    # none. Without this, "slope" would become a source band of such a
+    # dataset and fail late with an unclear error. So a band list cannot
+    # select a source band that has the name of a derived band.
+    known_derived_bands = all_computable_derived_bands()
+    derived_bands = [band for band in unified_bands if band in known_derived_bands]
+    source_bands = [band for band in unified_bands if band not in known_derived_bands]
 
-    # Local rasters cannot have derived bands (no slope/aspect computation
-    # path exists in LocalRasterAdapter). Surface this clearly so the user
-    # knows the catalog is the right place for that.
+    # Each adapter declares the derived bands that it can compute. Reject
+    # the others before any adapter is built.
     dataset_config = catalog_datasets[name]
     data_source = dataset_config.get("data_source")
-    if derived_bands and data_source != "earth_engine":
+    computable_derived_bands = get_adapter(data_source).computable_derived_bands
+    uncomputable_derived_bands = sorted(set(derived_bands) - computable_derived_bands)
+    if uncomputable_derived_bands:
+        computable_text = (
+            str(sorted(computable_derived_bands)) if computable_derived_bands else "none"
+        )
         raise ValueError(
-            f"Output '{batch_id}': dataset '{name}' is a {data_source!r} raster — "
-            f"derived bands {sorted(set(derived_bands))} are only supported for "
-            f"earth_engine datasets."
+            f"Output '{batch_id}': dataset '{name}' has data_source '{data_source}', whose "
+            f"adapter cannot compute the derived band(s) {uncomputable_derived_bands}. "
+            f"Derived bands that this adapter computes: {computable_text}. Remove "
+            f"{uncomputable_derived_bands} from the band list of '{name}'. In a band list, "
+            f"the names {sorted(known_derived_bands)} always mean derived bands."
         )
 
     # Enforce the catalog's per-dataset applicability whitelist. A derived
@@ -390,7 +398,11 @@ def _parse_run_config(
     """Parse and validate a single output run config dict into a RunSettings instance.
 
     Raises ValueError for any invalid or missing setting so callers don't need
-    to do any further validation on the returned object.
+    to do any further validation on the returned object. This includes a key
+    that is not in ``_RUN_CONFIG_KEYS`` or, inside ``settings``, not in
+    ``_SETTINGS_KEYS``, and a setting that the adapter of a dataset does not
+    support, by its capability declarations: the output_type, a reducer, or a
+    derived band.
     """
     # Use a numbered fallback batch_id when the user didn't provide one.
     batch_id = run_config.get("batch_id", f"output{index + 1}")
@@ -408,18 +420,38 @@ def _parse_run_config(
             f"letters, digits, '.', '_' and '-'."
         )
 
+    # Reject unknown keys before the checks of the required keys, so that a
+    # typing error such as 'setting' gets a message that names it, not
+    # "missing required 'settings' dict".
+    _validate_known_keys(
+        run_config,
+        _RUN_CONFIG_KEYS,
+        "the run config",
+        batch_id,
+        settings_keys=_SETTINGS_KEYS,
+    )
+
     # datasets is required — must be a non-empty list. Each entry is normalized
     # into a (name, band_overrides) tuple by the helper, which also handles all
-    # validation (catalog existence, malformed dicts, derived-on-local, ...).
+    # validation (catalog existence, malformed dicts, derived bands that the
+    # dataset's adapter cannot compute, ...).
     raw_datasets = run_config.get("datasets", [])
     if not raw_datasets:
         raise ValueError(f"Output '{batch_id}': missing required 'datasets' list")
+    _validate_datasets_is_list(raw_datasets, batch_id)
     datasets = [_normalize_dataset_entry(e, batch_id, catalog_datasets) for e in raw_datasets]
 
-    # settings is required — must be a non-empty dict.
+    # settings is required — must be a non-empty mapping with known keys.
     settings = run_config.get("settings", {}) or {}
+    if not isinstance(settings, Mapping):
+        raise ValueError(
+            f"Output '{batch_id}': 'settings' must be a mapping of setting names to values "
+            f"(a dict in Python, or indented 'key: value' lines in YAML), got "
+            f"{type(settings).__name__}: {settings!r}. Allowed keys: {sorted(_SETTINGS_KEYS)}."
+        )
     if not settings:
         raise ValueError(f"Output '{batch_id}': missing required 'settings' dict")
+    _validate_known_keys(settings, _SETTINGS_KEYS, "'settings'", batch_id)
 
     # output_type controls the entire processing path (stats vs tile export).
     output_type = settings.get("output_type")
@@ -430,6 +462,20 @@ def _parse_run_config(
     # entries of one dataset, or two raster folders whose names differ only in
     # letter case, would overwrite each other.
     _validate_unique_dataset_names(datasets, output_type, batch_id)
+
+    # Each adapter declares the output types that it supports. Reject the
+    # others here, before any adapter is built or any quota is used.
+    for dataset_name, _ in datasets:
+        data_source = catalog_datasets[dataset_name].get("data_source")
+        supported_output_types = get_adapter(data_source).output_types
+        if output_type not in supported_output_types:
+            raise ValueError(
+                f"Output '{batch_id}': dataset '{dataset_name}' has data_source "
+                f"'{data_source}', whose adapter does not support output_type "
+                f"'{output_type}'. Supported output types: {sorted(supported_output_types)}. "
+                f"Set output_type to one of these, or move '{dataset_name}' to a run config "
+                f"with a supported output_type."
+            )
 
     # resample_m is only meaningful for raster output.
     resample_m = settings.get("resample_m")
@@ -468,8 +514,12 @@ def _parse_run_config(
         raise ValueError("Statistics cannot be computed when output_type is 'raster'.")
     if output_type == "tabular":
         stats, user_stats = _parse_statistics(raw_stats, batch_id)
+        stats_by_dataset = _resolve_and_validate_stats_by_dataset(
+            datasets, stats, catalog_datasets, batch_id
+        )
     else:
         stats, user_stats = {}, None
+        stats_by_dataset = {}
 
     # window_size_m can be either one size or a list. Sizes are positive except
     # for the explicit zero sentinel used by point-only tabular sampling.
@@ -514,10 +564,103 @@ def _parse_run_config(
         window_sizes=window_sizes,
         min_coverage=min_coverage,
         stats=stats,
+        stats_by_dataset=stats_by_dataset,
         user_stats=user_stats,
         resample_m=resample_m,
         user_window_size=user_window_size,
     )
+
+
+def _validate_known_keys(
+    config: Mapping,
+    allowed_keys: frozenset[str],
+    location: str,
+    batch_id: str,
+    *,
+    settings_keys: frozenset[str] = frozenset(),
+) -> None:
+    """Raise ValueError if ``config`` has a key that is not in ``allowed_keys``.
+
+    ``_parse_run_config`` would ignore such a key, so a typing error
+    (``window_size`` for ``window_size_m``) would give a silently different
+    run. For each unknown key, the message says that it belongs inside
+    ``settings`` when it is in ``settings_keys``, or else suggests the closest
+    allowed key when one is close enough.
+
+    Args:
+        config: The run config, or its ``settings`` mapping.
+        allowed_keys: The keys that ``_parse_run_config`` reads at this level.
+        location: Where the keys are, for the message: ``"the run config"``
+            or ``"'settings'"``.
+        batch_id: The run config's batch_id, used in the error message.
+        settings_keys: The keys of ``settings``, when ``config`` is the run
+            config. Empty when ``config`` is ``settings``.
+
+    Raises:
+        ValueError: If ``config`` has a key that is not in ``allowed_keys``.
+    """
+    unknown_keys = [key for key in config if key not in allowed_keys]
+    if not unknown_keys:
+        return
+
+    # Name the unknown keys in config order. A key can be other than text (the
+    # YAML key "1:" gives an int), so compare its text. The cutoff 0.6 (the
+    # difflib default) suggests 'window_size_m' for 'window_size' and
+    # 'statistics' for 'stats', and nothing for an unrelated key such as
+    # 'max_workers'.
+    key_descriptions = []
+    for key in unknown_keys:
+        # A setting written next to 'datasets' is a common error, and no
+        # run-config key is close to it.
+        if key in settings_keys:
+            key_descriptions.append(f"{key!r} (this setting belongs inside 'settings')")
+            continue
+        close_matches = difflib.get_close_matches(str(key), sorted(allowed_keys), n=1, cutoff=0.6)
+        if close_matches:
+            key_descriptions.append(f"{key!r} (did you mean {close_matches[0]!r}?)")
+        else:
+            key_descriptions.append(repr(key))
+    raise ValueError(
+        f"Output '{batch_id}': {location} has the unknown key(s) "
+        f"{', '.join(key_descriptions)}. Allowed keys: {sorted(allowed_keys)}. Correct or "
+        f"remove the unknown key(s). envoi does not ignore them, because an ignored key "
+        f"would silently change the run."
+    )
+
+
+def _validate_datasets_is_list(raw_datasets: Any, batch_id: str) -> None:
+    """Raise ValueError if the ``datasets`` value of a run config is not a list or tuple.
+
+    Without this check, a mapping such as ``{"dem": ["slope"]}`` would give its
+    keys and silently drop the band lists, and a text value such as ``"dem"``
+    would give its letters as dataset names. For a mapping or a text value,
+    the message shows the same entries as a Python list, which is also valid
+    YAML (flow style).
+
+    Args:
+        raw_datasets: The non-empty ``datasets`` value from the run config.
+        batch_id: The run config's batch_id, used in the error message.
+
+    Raises:
+        ValueError: If ``raw_datasets`` is not a list or tuple.
+    """
+    if isinstance(raw_datasets, (list, tuple)):
+        return
+
+    message = (
+        f"Output '{batch_id}': 'datasets' must be a list of dataset entries, got "
+        f"{type(raw_datasets).__name__}: {raw_datasets!r}."
+    )
+
+    # Show the list form: one single-key dict per dataset of a mapping, or a
+    # list with the one dataset name.
+    if isinstance(raw_datasets, Mapping):
+        list_form = [{name: value} for name, value in raw_datasets.items()]
+    elif isinstance(raw_datasets, str):
+        list_form = [raw_datasets]
+    else:
+        raise ValueError(message)
+    raise ValueError(f"{message} Write it as a list: datasets: {list_form!r}.")
 
 
 def _validate_unique_dataset_names(
@@ -634,16 +777,16 @@ def _parse_statistics(
 
     # ---- typed dict ----
     if isinstance(raw, dict):
-        unknown_keys = set(raw.keys()) - _VALID_STAT_TYPES
+        unknown_keys = set(raw.keys()) - _DATA_TYPES
         if unknown_keys:
             raise ValueError(
                 f"Output '{batch_id}': unknown 'statistics' key(s) {sorted(unknown_keys)}. "
-                f"Allowed: {sorted(_VALID_STAT_TYPES)}."
+                f"Allowed: {sorted(_DATA_TYPES)}."
             )
         if not raw:
             raise ValueError(
                 f"Output '{batch_id}': 'statistics' dict must contain at least one of "
-                f"{sorted(_VALID_STAT_TYPES)}."
+                f"{sorted(_DATA_TYPES)}."
             )
         normalized: dict[str, list[str]] = {}
         for key, reducers in raw.items():
@@ -662,11 +805,11 @@ def _parse_statistics(
 
 def _validate_reducer_names(reducers: list, batch_id: str, context: str) -> None:
     """Raise ValueError if any reducer name is not in the known set."""
-    unknown = [r for r in reducers if r not in _ALL_KNOWN_REDUCERS]
+    unknown = [r for r in reducers if r not in KNOWN_REDUCERS]
     if unknown:
         raise ValueError(
             f"Output '{batch_id}': unknown reducer(s) {unknown} in '{context}'. "
-            f"Valid reducers: {sorted(_ALL_KNOWN_REDUCERS)}."
+            f"Valid reducers: {sorted(KNOWN_REDUCERS)}."
         )
 
 
@@ -678,21 +821,74 @@ def _resolve_stats_for_dataset(
 ) -> list[str]:
     """Return the reducer list to use for one dataset based on its data_type.
 
-    Falls back to 'continuous' when data_type is None or unrecognised, since
-    most ecological rasters are continuous and users often omit data_type for
-    local datasets. Raises ValueError when the resolved list would be empty
-    so the user gets a clear message rather than a run with no output columns.
+    Falls back to 'continuous' when data_type is None, since most ecological
+    rasters are continuous and users often omit data_type for local datasets.
+    Raises ValueError when the resolved list would be empty so the user gets a
+    clear message rather than a run with no output columns.
     """
-    resolved_type = data_type if data_type in _VALID_STAT_TYPES else "continuous"
+    resolved_type = data_type if data_type in _DATA_TYPES else "continuous"
     reducers = stats.get(resolved_type)
     if not reducers:
         raise ValueError(
-            f"Dataset '{dataset_name}' has data_type='{data_type}' but the "
-            f"'{resolved_type}' statistics list is missing or empty. "
-            f"Add a '{resolved_type}' key to the 'statistics' dict in the run config "
-            f"for output '{batch_id}'."
+            f"Output '{batch_id}': dataset '{dataset_name}' has data_type='{data_type}' but "
+            f"the '{resolved_type}' statistics list is missing or empty. "
+            f"Add a '{resolved_type}' key to the 'statistics' dict in the run config."
         )
     return reducers
+
+
+def _resolve_and_validate_stats_by_dataset(
+    datasets: list[tuple[str, dict[str, Any]]],
+    stats: dict[str, list[str]],
+    catalog_datasets: dict,
+    batch_id: str,
+) -> dict[str, list[str]]:
+    """Return the reducer list of each dataset of a tabular output, and check it.
+
+    Each list is the ``stats`` list of the dataset's data_type (see
+    ``_resolve_stats_for_dataset``). Each reducer must be in the
+    ``supported_reducers`` declaration of the dataset's adapter. No adapter
+    is built.
+
+    Args:
+        datasets: The normalized ``(dataset_name, band_overrides)`` pairs.
+        stats: The normalized ``statistics`` setting from ``_parse_statistics``.
+        catalog_datasets: The merged catalog's ``datasets`` dict.
+        batch_id: The run config's batch_id, used in the error messages.
+
+    Returns:
+        The reducer list of each dataset, keyed by dataset name.
+
+    Raises:
+        ValueError: If the ``statistics`` setting has no list for the data_type
+            of a dataset, or if a reducer is not supported by the adapter of
+            a dataset.
+    """
+    stats_by_dataset: dict[str, list[str]] = {}
+    for dataset_name, _ in datasets:
+        dataset_config = catalog_datasets[dataset_name]
+        reducers = _resolve_stats_for_dataset(
+            dataset_config.get("data_type"), stats, dataset_name, batch_id
+        )
+
+        # Each adapter declares the reducers that it supports. An unsupported
+        # reducer would otherwise fail inside the adapter, after other
+        # datasets possibly used quota.
+        data_source = dataset_config.get("data_source")
+        supported_reducers = get_adapter(data_source).supported_reducers
+        unsupported_reducers = [
+            reducer for reducer in reducers if reducer not in supported_reducers
+        ]
+        if unsupported_reducers:
+            raise ValueError(
+                f"Output '{batch_id}': dataset '{dataset_name}' has data_source "
+                f"'{data_source}', whose adapter does not support the reducer(s) "
+                f"{unsupported_reducers}. Supported reducers: {sorted(supported_reducers)}. "
+                f"Remove {unsupported_reducers} from 'statistics', or move '{dataset_name}' "
+                f"to a run config without them."
+            )
+        stats_by_dataset[dataset_name] = reducers
+    return stats_by_dataset
 
 
 def _load_yaml(path_or_dict):
@@ -704,10 +900,24 @@ def _load_yaml(path_or_dict):
 
 
 def _as_config_list(config) -> list[dict]:
-    """Load and normalize config into a list of output config dicts."""
+    """Load and normalize config into a list of output config dicts.
+
+    Raises ValueError if ``config`` is not a dict, a list, or a path to a YAML
+    file, or if an item of the list is not a mapping.
+    """
     raw = _load_yaml(config)
     if isinstance(raw, dict):
         return [raw]
     if isinstance(raw, list):
+        # Each item must be one run config. Without this check, an item such
+        # as a dataset name fails later with an AttributeError.
+        for index, run_config in enumerate(raw):
+            if not isinstance(run_config, Mapping):
+                raise ValueError(
+                    f"Item {index + 1} of the config list (counting from 1) is a "
+                    f"{type(run_config).__name__}, not a run config: {run_config!r}. Each "
+                    f"run config must be a mapping (a dict in Python, or 'key: value' lines "
+                    f"in YAML) with the keys {sorted(_RUN_CONFIG_KEYS)}."
+                )
         return raw
     raise ValueError("config must be a dict, list, or path to a YAML file.")

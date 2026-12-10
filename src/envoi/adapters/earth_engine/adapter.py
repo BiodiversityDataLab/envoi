@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -30,14 +30,17 @@ import pandas as pd
 from tqdm.auto import tqdm
 
 from ..._filenames import build_tile_filenames
-from ...catalog import load_defaults
+from ...catalog import _DATA_TYPES, CatalogError, load_defaults
 from ...geo import build_tile_crs_zones, get_utm_crs, tile_pixel_count, tile_top_left
-from ...metadata import summarize_date_info, summarize_tile_export
+from ...metadata import summarize_date_info
 from ...progress import ProgressStepCallback, emit_progress_step
 from ...qc import format_point_error
-from ..base import BaseAdapter
+from ...reducers import KNOWN_REDUCERS
+from ..base import _BAND_NAMING_KEY, _PER_BAND_NAMING, BaseAdapter
 from ._image import (
+    KNOWN_DERIVED_BANDS,
     _build_image,
+    _check_gee_can_start,
     _count_gap_days,
     _ensure_gee_init,
     _find_nearest_timestamp,
@@ -65,15 +68,22 @@ except Exception:
 
 logger = logging.getLogger(__name__)
 
-# The mark that a per-call band list puts in the merged config of its dataset
-# (``_normalize_dataset_entry`` in ``_config_parsing.py`` adds it to the band
-# overrides). With the mark, every statistic key is named after its band
-# (``{band}_{reducer}``, ``{band}_point``), also for one band, as the local
-# adapter does for a band list. Without it, the per-call list ``["B4"]`` would
-# give the bare keys of a single-band catalog default (``mean``), and the
-# column name would not say which band was selected.
-_BAND_NAMING_KEY = "band_naming"
-_PER_BAND_NAMING = "per_band"
+# The options that `dataset_spec` of an Earth Engine catalog entry can set.
+# `image` and `collection` replace the asset type that __post_init__ detects.
+_DATASET_SPEC_KEYS = frozenset(
+    {"image", "collection", "native_scale_m", "use_utm_zone", "collection_date_policy"}
+)
+
+# Keys that belong at the top level of a catalog entry, not in `dataset_spec`.
+# In dataset_spec they would replace the bands of a per-call band list (see
+# __post_init__) and skip the derived-band checks of config parsing.
+_TOP_LEVEL_BAND_KEYS = ("bands", "derived_bands")
+
+# The values of dataset_spec.collection_date_policy. The adapter compares them
+# without letter case. An unknown value would be read as "contains" by one
+# part of the date selection and as "nearest" by another, so it is rejected
+# when the catalog is loaded or registered.
+_COLLECTION_DATE_POLICIES = frozenset({"nearest", "contains", "mosaic"})
 
 
 # ---------------------------------------------------------------------------
@@ -103,6 +113,18 @@ class GeeRasterAdapter(BaseAdapter):
     used.
     """
 
+    # Capability declarations (see BaseAdapter). No annotations: in this
+    # dataclass, an annotation would make them fields.
+    output_types = frozenset({"tabular", "raster"})
+    supported_reducers = KNOWN_REDUCERS
+    computable_derived_bands = KNOWN_DERIVED_BANDS
+    # The catalog keys that __post_init__ reads in addition to the generic
+    # keys: the options of `dataset_spec`, the number of parallel requests
+    # (`max_workers`, default from defaults.yml), and `crs`, the CRS that the
+    # metadata records when Earth Engine cannot resolve the asset's projection
+    # (default EPSG:4326).
+    catalog_keys = frozenset({"dataset_spec", "max_workers", "crs"})
+
     spec: dict[str, Any]
     _static_image: Any = field(default=None, init=False, repr=False)
     _needs_per_point_date: bool = field(default=False, init=False, repr=False)
@@ -111,6 +133,90 @@ class GeeRasterAdapter(BaseAdapter):
     # _BAND_NAMING_KEY in the spec): statistic keys are then named after their
     # bands, also for one band.
     _band_named_keys: bool = field(default=False, init=False, repr=False)
+
+    # ------------------------------------------------------------------
+    # Catalog rules
+    # ------------------------------------------------------------------
+
+    @classmethod
+    def validate_catalog_entry(cls, name: str, entry: dict) -> None:
+        """Check the Earth Engine rules of one catalog entry.
+
+        ``data_type`` is required and not null, because it selects the
+        continuous or categorical reducers and Earth Engine cannot tell it.
+        ``dataset_spec``, when set, is a mapping with only the keys of
+        ``_DATASET_SPEC_KEYS``, and its ``collection_date_policy`` is one of
+        ``_COLLECTION_DATE_POLICIES`` in any letter case. Sends no request.
+
+        Args:
+            name: The name of the dataset (its key under ``datasets``).
+            entry: A copy of the catalog entry. Not changed.
+
+        Raises:
+            CatalogError: If a rule is broken. The message names the dataset,
+                the key, and the allowed values or keys.
+        """
+        if entry.get("data_type") is None:
+            raise CatalogError(
+                f"datasets.{name}: missing required key 'data_type' for data_source "
+                f"'earth_engine' (null is not allowed). "
+                f"Valid values are: {', '.join(sorted(_DATA_TYPES))}."
+            )
+
+        if "dataset_spec" not in entry:
+            return
+        dataset_spec = entry["dataset_spec"]
+        if not isinstance(dataset_spec, Mapping):
+            raise CatalogError(
+                f"datasets.{name}: dataset_spec must be a mapping of options, got "
+                f"{dataset_spec!r}. Allowed keys: {sorted(_DATASET_SPEC_KEYS)}. Remove "
+                f"'dataset_spec' when the dataset needs no option."
+            )
+        for key in _TOP_LEVEL_BAND_KEYS:
+            if key in dataset_spec:
+                raise CatalogError(
+                    f"datasets.{name}: dataset_spec.{key} is not allowed. Move '{key}' to "
+                    f"the top level of the catalog entry, next to 'path'."
+                )
+        unknown_keys = sorted(
+            (key for key in dataset_spec if key not in _DATASET_SPEC_KEYS), key=str
+        )
+        if unknown_keys:
+            raise CatalogError(
+                f"datasets.{name}: unknown dataset_spec key(s) {unknown_keys}. "
+                f"Allowed keys: {sorted(_DATASET_SPEC_KEYS)}."
+            )
+
+        if "collection_date_policy" in dataset_spec:
+            policy = dataset_spec["collection_date_policy"]
+            if not isinstance(policy, str) or policy.lower() not in _COLLECTION_DATE_POLICIES:
+                raise CatalogError(
+                    f"datasets.{name}: unknown dataset_spec.collection_date_policy "
+                    f"{policy!r}. Valid values are: "
+                    f"{', '.join(sorted(_COLLECTION_DATE_POLICIES))}."
+                )
+
+    @classmethod
+    def check_dataset(cls, spec: dict, *, context: str) -> None:
+        """Check that Earth Engine can start before ``extract()`` builds any adapter.
+
+        Earth Engine starts when the first adapter is built
+        (``__post_init__`` calls ``_ensure_gee_init``). Without this check, a
+        call without credentials would stop only there: after the datasets
+        before it used time, and after the outputs of earlier run configs
+        were written. Sends no request.
+
+        Args:
+            spec: The merged catalog entry. Not used: the check is the same
+                for every Earth Engine dataset.
+            context: The start of each error message. Not used: the error is
+                the one of ``init_gee()``, which names no dataset.
+
+        Raises:
+            FileNotFoundError: Earth Engine is not initialized and no key file
+                is found (see ``_check_gee_can_start``).
+        """
+        _check_gee_can_start()
 
     # ------------------------------------------------------------------
     # Setup
@@ -1491,7 +1597,6 @@ class GeeRasterAdapter(BaseAdapter):
         self,
         spec: dict,
         meta_list: list | None = None,
-        exported_paths: list | None = None,
         quality: dict | None = None,
         lats: Sequence[float] | None = None,
         lons: Sequence[float] | None = None,
@@ -1576,15 +1681,10 @@ class GeeRasterAdapter(BaseAdapter):
             if band_coverage_summary:
                 meta["band_coverage_pct"] = band_coverage_summary
 
-        # QC/coverage stats accumulated during processing. Make a copy so we
-        # don't mutate the caller's dict when adding the tile-export summary.
-        quality = dict(quality or {})
-        # Tile-export summary: populated only when this call is for the raster path.
-        if exported_paths is not None:
-            n_points = len(lats) if lats is not None else len(exported_paths)
-            quality["tiles"] = summarize_tile_export(exported_paths, n_points)
+        # QC/coverage stats accumulated during processing, as the last key.
+        # A copy, so that the entry does not share the caller's dict.
         if quality:
-            meta["quality"] = quality
+            meta["quality"] = dict(quality)
 
         return meta
 

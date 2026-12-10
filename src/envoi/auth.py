@@ -59,6 +59,56 @@ def _default_credentials_path() -> Path | None:
     return None
 
 
+def _find_credentials_file(credentials_path: str | Path | None = None) -> Path:
+    """Return the key file that ``init_gee()`` reads, or raise its "not found" error.
+
+    ``init_gee()`` calls this to find its key file. The Earth Engine adapter's
+    pre-flight check calls it too, so both look in the same places and give
+    the same error. Reads no file content and sends no request.
+
+    Args:
+        credentials_path: An explicit path to the key file. When omitted, the
+            file is looked up in the order of ``_default_credentials_path()``.
+
+    Returns:
+        The path of the key file. The file exists.
+
+    Raises:
+        FileNotFoundError: If no key file is found. The message lists every
+            location that was checked.
+    """
+    # Resolve the path: explicit argument wins, otherwise walk the lookup chain.
+    if credentials_path is not None:
+        path = Path(credentials_path)
+    else:
+        path = _default_credentials_path()
+
+    if path is None or not path.exists():
+        # Build the location list so the error message is actionable. The
+        # env-var line shows the current value when set so the user can
+        # spot typos in their config.
+        env_value = os.environ.get(ENV_VAR)
+        env_line = (
+            f"  - ${ENV_VAR} (currently: {env_value!r})"
+            if env_value
+            else f"  - ${ENV_VAR} (not set)"
+        )
+        checked = "\n".join(
+            [
+                env_line,
+                f"  - {USER_CONFIG_PATH}",
+                f"  - {Path.cwd() / CWD_RELATIVE_PATH}",
+            ]
+        )
+        raise FileNotFoundError(
+            "Google Earth Engine credentials not found. Checked:\n"
+            f"{checked}\n"
+            "Download a service account JSON from the GCP Console and either "
+            f"set ${ENV_VAR} or place it at one of the paths above."
+        )
+    return path
+
+
 def _build_credentials_from_json(credentials_json: str | bytes | Mapping[str, Any]) -> Any:
     """Build Earth Engine credentials from the content of a service account key.
 
@@ -158,35 +208,7 @@ def init_gee(
         key_source = "the supplied key"
         key_container = "key"
     else:
-        # Resolve the path: explicit argument wins, otherwise walk the lookup chain.
-        if credentials_path is not None:
-            path = Path(credentials_path)
-        else:
-            path = _default_credentials_path()
-
-        if path is None or not path.exists():
-            # Build the location list so the error message is actionable. The
-            # env-var line shows the current value when set so the user can
-            # spot typos in their config.
-            env_value = os.environ.get(ENV_VAR)
-            env_line = (
-                f"  - ${ENV_VAR} (currently: {env_value!r})"
-                if env_value
-                else f"  - ${ENV_VAR} (not set)"
-            )
-            checked = "\n".join(
-                [
-                    env_line,
-                    f"  - {USER_CONFIG_PATH}",
-                    f"  - {Path.cwd() / CWD_RELATIVE_PATH}",
-                ]
-            )
-            raise FileNotFoundError(
-                "Google Earth Engine credentials not found. Checked:\n"
-                f"{checked}\n"
-                "Download a service account JSON from the GCP Console and either "
-                f"set ${ENV_VAR} or place it at one of the paths above."
-            )
+        path = _find_credentials_file(credentials_path)
 
         # ee.ServiceAccountCredentials reads the email out of the JSON itself,
         # so we don't need to crack the file open here — just pass the path.

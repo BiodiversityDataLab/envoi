@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 import math
 import warnings
 from collections.abc import Sequence
@@ -32,10 +33,9 @@ from ..geo import (
     tile_pixel_count,
     tile_top_left,
 )
-from ..metadata import summarize_tile_export
 from ..progress import ProgressStepCallback, emit_progress_step
 from ..qc import format_point_error
-from ..reducers import get_reducer
+from ..reducers import KNOWN_REDUCERS, get_reducer
 from .base import BaseAdapter
 
 try:
@@ -46,6 +46,8 @@ except ImportError:
     # may not be available yet. Any other exception is a real bug and should
     # surface, so we deliberately do not catch a broader class here.
     _register = None
+
+logger = logging.getLogger(__name__)
 
 
 def _is_nodata(value, nodata) -> bool:
@@ -174,13 +176,14 @@ def _resolve_local_raster_settings(
       differs raises. When the file has no CRS, envoi uses the catalog
       ``crs``, and without one it raises.
 
-    The values that ``catalog._inspect_raster`` copies from the file into a
-    catalog entry never raise: a GeoTIFF has one nodata value for all bands,
-    and the CRS comparison uses the same ``to_epsg()`` rule as that function.
+    The values that ``LocalRasterAdapter.inspect_catalog_entry`` copies from
+    the file into a catalog entry never raise: a GeoTIFF has one nodata value
+    for all bands, and the CRS comparison uses the same ``to_epsg()`` rule as
+    that method.
 
-    ``extract()`` calls this for every local dataset of every run config
-    before the first adapter is built, and ``LocalRasterAdapter`` calls it
-    again to store the result.
+    ``LocalRasterAdapter.check_dataset`` calls this for every local dataset
+    of every run config before ``extract()`` builds the first adapter, and
+    ``LocalRasterAdapter.__post_init__`` calls it again to store the result.
 
     Args:
         spec: The merged catalog entry: the catalog entry plus the run
@@ -319,9 +322,9 @@ def _resolve_local_raster_settings(
         return catalog_crs, nodata, nodata_source
 
     if catalog_crs is not None:
-        # Compare EPSG codes first, as catalog._inspect_raster writes the code
-        # of the file's CRS. A WKT text can differ in details from the file's
-        # own CRS although both describe the same CRS.
+        # Compare EPSG codes first, as LocalRasterAdapter.inspect_catalog_entry
+        # writes the code of the file's CRS. A WKT text can differ in details
+        # from the file's own CRS although both describe the same CRS.
         file_epsg = file_crs.to_epsg()
         catalog_epsg = catalog_crs.to_epsg()
         if file_epsg is not None and catalog_epsg is not None:
@@ -369,7 +372,118 @@ def _cut_window_at_antimeridian(window_geojson: dict) -> dict:
 
 @dataclass
 class LocalRasterAdapter(BaseAdapter):
+    # Capability declarations (see BaseAdapter). No annotations: in this
+    # dataclass, an annotation would make them fields. The local adapter
+    # computes no derived bands (such as slope) from a raster band.
+    output_types = frozenset({"tabular", "raster"})
+    supported_reducers = KNOWN_REDUCERS
+    computable_derived_bands = frozenset()
+    # The catalog keys in addition to the generic keys: `crs` and `nodata`
+    # fill values that the file does not declare (_resolve_local_raster_settings).
+    # inspect_catalog_entry adds them and `resolution_m`, `type`, and
+    # `band_count`, which are for information only.
+    catalog_keys = frozenset({"crs", "nodata", "resolution_m", "type", "band_count"})
+
     spec: dict[str, Any]
+
+    # ------------------------------------------------------------------
+    # Catalog inspection
+    # ------------------------------------------------------------------
+
+    @classmethod
+    def inspect_catalog_entry(cls, name: str, entry: dict) -> dict:
+        """Return a copy of a catalog entry with the metadata of its raster file.
+
+        Reads the file of ``entry["path"]`` and adds each of these keys that
+        the entry does not set: ``crs`` (``EPSG:<code>``, or the text form of
+        a CRS without an EPSG code), ``resolution_m`` (the pixel width in
+        metres, or None for a CRS without a length unit), ``type``
+        (``"raster"``), ``nodata`` (only when the file declares one), and
+        ``band_count``. Opens the file and closes it again.
+
+        A missing file gives an unchanged copy. A file that cannot be read
+        gives a logged warning, and the copy has the values read before the
+        failure, so the catalog still loads.
+
+        Args:
+            name: The name of the dataset, for the log messages.
+            entry: A copy of the catalog entry. Not changed.
+
+        Returns:
+            A new dict: ``entry`` with the values read from the file.
+        """
+        inspected_entry = dict(entry)
+        raster_path = Path(inspected_entry["path"])
+        if not raster_path.exists():
+            return inspected_entry
+
+        try:
+            with rasterio.open(raster_path) as src:
+                if "crs" not in inspected_entry:
+                    epsg = src.crs.to_epsg()
+                    if epsg:
+                        inspected_entry["crs"] = f"EPSG:{epsg}"
+                    else:
+                        inspected_entry["crs"] = str(src.crs)
+                    logger.debug("datasets.%s: auto-detected crs=%s", name, inspected_entry["crs"])
+
+                if "resolution_m" not in inspected_entry:
+                    # Pixel width in metres, also for a CRS in degrees or feet
+                    # (None for a CRS without a length unit).
+                    inspected_entry["resolution_m"] = pixel_size_m(src.crs, src.res[0])
+                    logger.debug(
+                        "datasets.%s: auto-detected resolution_m=%s",
+                        name,
+                        inspected_entry["resolution_m"],
+                    )
+
+                if "type" not in inspected_entry:
+                    inspected_entry["type"] = "raster"
+
+                if "nodata" not in inspected_entry and src.nodata is not None:
+                    inspected_entry["nodata"] = src.nodata
+
+                if "band_count" not in inspected_entry:
+                    # Store the number of bands as informational metadata only.
+                    # Which bands to actually read is decided by the adapter at runtime.
+                    inspected_entry["band_count"] = src.count
+
+        # Deliberately broad: auto-inspection is a convenience, so any failure
+        # (unreadable file, driver error) must degrade to a warning rather
+        # than stop the user's catalog from loading.
+        except Exception as error:
+            logger.warning(
+                "datasets.%s: could not read raster metadata from %s: %s", name, raster_path, error
+            )
+
+        return inspected_entry
+
+    # ------------------------------------------------------------------
+    # Pre-flight check
+    # ------------------------------------------------------------------
+
+    @classmethod
+    def check_dataset(cls, spec: dict, *, context: str) -> None:
+        """Check the file, the selected bands, and the CRS and nodata settings of a local raster.
+
+        Calls ``_resolve_local_raster_settings`` and discards its result, so
+        that a missing file, a band that is not in the file, or a catalog
+        ``nodata`` or ``crs`` that conflicts with the file stops
+        ``extract()`` before any adapter is built. ``__post_init__`` calls it
+        again and stores the result. Opens the file and closes it again.
+
+        Args:
+            spec: The merged catalog entry: the catalog entry plus the run
+                config's band overrides. Not changed.
+            context: The start of each error message, for example
+                ``"Output 'terrain': dataset 'my_dem'"``.
+
+        Raises:
+            FileNotFoundError: If the file does not exist.
+            ValueError: If a setting is not valid (see
+                ``_resolve_local_raster_settings``).
+        """
+        _resolve_local_raster_settings(spec, context=context)
 
     # ------------------------------------------------------------------
     # Setup / lifecycle
@@ -1478,7 +1592,6 @@ class LocalRasterAdapter(BaseAdapter):
         self,
         spec: dict[str, Any],
         meta_list: list | None = None,
-        exported_paths: list | None = None,
         quality: dict | None = None,
         lats: Sequence[float] | None = None,
         lons: Sequence[float] | None = None,
@@ -1542,15 +1655,10 @@ class LocalRasterAdapter(BaseAdapter):
         if dataset_info:
             meta["dataset_information"] = dataset_info
 
-        # QC/coverage stats accumulated during processing. Make a copy so we
-        # don't mutate the caller's dict when adding the tile-export summary.
-        quality = dict(quality or {})
-        # Tile-export summary: populated only when this call is for the raster path.
-        if exported_paths is not None:
-            n_points = len(lats) if lats is not None else len(exported_paths)
-            quality["tiles"] = summarize_tile_export(exported_paths, n_points)
+        # QC/coverage stats accumulated during processing, as the last key.
+        # A copy, so that the entry does not share the caller's dict.
         if quality:
-            meta["quality"] = quality
+            meta["quality"] = dict(quality)
 
         return meta
 

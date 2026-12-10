@@ -183,6 +183,10 @@ def make_quantile(quantile: float) -> Callable[[Iterable], float]:
 
 # Add new reducers here, then they are available in configs
 # via their dictionary key, e.g. "mean", "std", "q10", "sum", ...
+# A new reducer must also be handled by every adapter whose
+# ``supported_reducers`` includes it (both built-in adapters declare all of
+# KNOWN_REDUCERS below), or be removed from that declaration.
+# tests/test_adapters.py checks this for the Earth Engine adapter.
 _REGISTRY: dict[str, Callable] = {
     # core stats
     "mean": r_mean,
@@ -213,6 +217,14 @@ _REGISTRY: dict[str, Callable] = {
 # value instead of reducing a window of pixels), so looking them up via
 # get_reducer() is always a bug in the caller.
 SPECIAL_REDUCERS = frozenset({"point"})
+
+
+# Every reducer name that a run config can request: the reducers of the
+# registry above and the adapter-level ones. The set is closed. Config parsing
+# rejects any other name, because an unknown name would give no output without
+# an error. The ``supported_reducers`` of each adapter must be a subset of this
+# set (``envoi.adapters.register`` checks it).
+KNOWN_REDUCERS = frozenset(_REGISTRY) | SPECIAL_REDUCERS
 
 
 # Reducers that assume continuous data and are inappropriate for categorical data.
@@ -334,7 +346,11 @@ def validate_reducers(
 
 
 def list_reducers() -> list[str]:
-    """Return sorted names of registered reducers."""
+    """Return sorted names of registered reducers.
+
+    The adapter-level ``point`` reducer is not in the list. ``KNOWN_REDUCERS``
+    holds every reducer name that a run config can request.
+    """
     return sorted(_REGISTRY.keys())
 
 
