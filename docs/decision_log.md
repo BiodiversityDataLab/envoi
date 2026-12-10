@@ -431,3 +431,23 @@ This entry changes three values of "Hosted limits and retention" (2026-10-08). T
   - With more resources from Serve (for example 4 vCPU and 8 GB), `ENVOI_WEBAPP_MAX_JOBS` can be raised to about 6. That also needs a larger disk budget (a constant in `settings.py`), because 6 running jobs reserve 3 GB.
   - A running local web app shows a changed `ee_catalog.yml` only after a restart.
   - Not measured yet: a large download through Serve's proxy.
+
+## 2026-12-10 — Pinned versions of ruff and black
+
+The user decided this on 2026-12-10.
+
+- **Decision:**
+  - The `dev` extra in `pyproject.toml` pins `ruff==0.17.6` and `black==26.12.0`. `.pre-commit-config.yaml` uses the same revs.
+  - The weekly workflow `.github/workflows/pre-commit-autoupdate.yml` is removed.
+  - These versions stay fixed. Only a maintainer decision changes them, and then both files change in the same commit.
+- **Reason:**
+  - Before, CI installed the newest ruff and black from PyPI (`ruff>=0.5.0`, `black>=24.3.0`), but the pre-commit hooks used fixed revs. A new release could make CI fail on code that passed the local hooks. Ruff 0.17 did this with rule SIM102 in `extract.py`.
+  - The autoupdate workflow could not open pull requests ("GitHub Actions is not permitted to create or approve pull requests"). It failed every week since at least 2026-11-09. Its updates also did not prevent the CI failures, because CI used the newest versions in all cases.
+- **Rejected:**
+  - Keep the workflow and let GitHub Actions open pull requests: CI does not run on pull requests that the workflow token opens, and the versions continue to change.
+  - Run `pre-commit run --all-files` in CI instead of pinning the `dev` extra: `ruff check` and `black --check` in the development environment would still use the newest versions. This also needs changes to `ci.yml` and to the commands in `AGENTS.md`.
+  - Remove only the workflow: CI continues to use the newest versions and fails after new releases.
+- **Consequences:**
+  - New ruff rules and black styles do not come into the project automatically.
+  - Contributors run `pip install -e ".[dev]"` again to get the pinned versions.
+  - Gitleaks also stays at its pinned rev (v8.30.0) in `.pre-commit-config.yaml`.
