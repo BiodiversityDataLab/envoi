@@ -6,6 +6,10 @@ import json
 import pandas as pd
 import pytest
 
+from envoi import list_reducers
+from envoi._config_parsing import _as_config_list, _parse_run_configs
+from envoi.catalog import load_catalogs, load_defaults
+from envoi.extract import _DEFAULT_CATALOGS
 from envoi_webapp import helpers
 from envoi_webapp.helpers import (
     RASTER_OUTPUT,
@@ -274,6 +278,47 @@ def test_build_run_config_mixes_output_types_per_row():
                 "resample_m": 10,
             },
         },
+    ]
+
+
+def test_build_run_config_output_passes_the_run_config_parser_of_extract():
+    """Every run config that the web app builds passes the strict run-config parser of extract().
+
+    The parser rejects keys that it does not know. The rows cover each dataset
+    that the web app lists, with each window statistic that the page offers
+    for it plus the point value, a point-only row, and a raster row.
+    """
+    dataset_catalog.cache_clear()
+    try:
+        catalog = dataset_catalog()
+    finally:
+        # Later tests read the catalog again.
+        dataset_catalog.cache_clear()
+    assert len(catalog) > 0
+    rows = []
+    for dataset, entry in catalog.items():
+        # As on the page: "point" is a separate choice, not a window statistic.
+        window_statistics = tuple(
+            reducer
+            for reducer in permissible_statistics_for_dataset(entry, list_reducers())
+            if reducer != "point"
+        )
+        rows += [
+            DatasetSelection(dataset, TABULAR_OUTPUT, (100, 500), (*window_statistics, "point")),
+            DatasetSelection(dataset, TABULAR_OUTPUT, (0,), ("point",)),
+            DatasetSelection(dataset, RASTER_OUTPUT, (200,)),
+        ]
+    run_configs = build_run_config(rows)
+
+    # The same parse step as in extract(), with the catalog that extract() loads.
+    all_run_settings = _parse_run_configs(
+        _as_config_list(run_configs),
+        load_defaults(),
+        load_catalogs(_DEFAULT_CATALOGS)["datasets"],
+    )
+
+    assert [run_settings.batch_id for run_settings in all_run_settings] == [
+        run_config["batch_id"] for run_config in run_configs
     ]
 
 
